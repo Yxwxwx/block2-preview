@@ -22,10 +22,16 @@
 
 #ifdef _USE_DMRG
 #include "pybind/pybind_dmrg.hpp"
+#if defined(_USE_SG) && defined(_USE_COMPLEX)
+#include "pybind/pybind_rr.hpp"
+#endif
 #endif
 
 #ifdef _USE_BIG_SITE
 #include "pybind/pybind_big_site.hpp"
+#if defined(_USE_SG) && defined(_USE_COMPLEX)
+#include "pybind/pybind_spinor_big_site.hpp"
+#endif
 #endif
 
 #ifdef _USE_SP_DMRG
@@ -289,6 +295,7 @@ PYBIND11_MODULE(block2, m) {
 #endif
 #ifdef _USE_COMPLEX
     bind_dmrg<SGF, complex<double>>(m_sgf_cpx, "SGF");
+    bind_rr<complex<double>>(m_sgf_cpx);
     bind_dmrg<SGB, complex<double>>(m_sgb_cpx, "SGB");
 #ifdef _USE_SU2SZ
     bind_fl_trans_mps_spin_specific<SZ, SGF, complex<double>>(m_sz_cpx, "sgf");
@@ -389,6 +396,9 @@ PYBIND11_MODULE(block2, m) {
 #endif
 
 #ifdef _USE_BIG_SITE
+#if defined(_USE_SG) && defined(_USE_COMPLEX)
+    bind_spinor_big_site<complex<double>>(m_sgf_cpx);
+#endif
 #ifdef _USE_SU2SZ
     bind_fl_big_site<SU2, double>(m_su2);
     bind_fl_hamiltonian_big_site<SU2, double>(m_su2);

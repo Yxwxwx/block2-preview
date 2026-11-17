@@ -24,3 +24,14 @@ __pycache__/
 *.egg-info
 dist/
 .idea
+.venv/
+.uv-cache/
+
+# Local cluster environment and development helpers.
+/.python-version
+/uv.lock
+/AGENTS.md
+/tools/
+/docs/source/user/cluster-build.rst
+/.pytest_cache/
+/plan

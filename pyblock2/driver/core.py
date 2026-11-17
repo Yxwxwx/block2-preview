@@ -716,6 +716,13 @@ class DMRGDriver:
         self.pg = "c1"
         self.orb_sym = None
         self.ghamil = None
+        self.n_orbitals = None
+        self._big_site_layout = None
+        self._big_site_hamil = None
+        self._big_site_right = None
+        self._big_site_fcidump = None
+        self._big_site_integrals = None
+        self._big_site_ready = False
         self.n_elec = None
         self._dmrg = None
         self._sweep_wfn_spectra = None
@@ -889,8 +896,837 @@ class DMRGDriver:
         """Site basis for MPS."""
         return [
             {bz.quanta[ix]: bz.n_states[ix] for ix in range(bz.n)}
-            for bz in self.ghamil.basis
+            for bz in self._get_mps_basis()
         ]
+
+    @property
+    def big_site_layout(self):
+        """Physical spinor partition, or None for an ordinary chain."""
+        return None if self._big_site_layout is None else dict(self._big_site_layout)
+
+    def _initialize_big_site_system(self, n_sites, n_elec, spin, orb_sym, spec):
+        import operator
+
+        if self.symm_type != SymmetryTypes.SGFCPX or self.pg != "c1":
+            raise ValueError("BigSite requires complex128 SGFCPX with C1 symmetry")
+        if self.mpi is not None:
+            self.prule = self.bw.bs.ParallelRuleQC(self.mpi)
+        if self.bw.b.Global.threading.seq_type != self.bw.b.SeqTypes.Nothing:
+            raise ValueError('Spinor BigSite requires DMRGDriver(seq_type="Nothing")')
+        if self.reorder_idx is not None:
+            raise ValueError("BigSite requires original inactive|active|external orbital order")
+        required = {"side", "n_inactive", "n_active", "n_external", "mrci_order"}
+        if (not isinstance(spec, dict) or not required <= spec.keys()
+            or spec.keys() - required - {"max_operator_bytes"}):
+            raise ValueError("big_site requires side, n_inactive, n_active, n_external, mrci_order")
+        if spec["side"] != "right" or spec["mrci_order"] != 2:
+            raise ValueError("Only right external BigSite MRCISD is supported")
+        counts = [operator.index(spec[x]) for x in ("n_inactive", "n_active", "n_external")]
+        ni, na, nv = counts
+        if not 0 <= ni <= 2 or na < 1 or nv < 1 or sum(counts) != n_sites:
+            raise ValueError("Invalid spinor partition: require 0 <= inactive <= 2, active/external > 0 and sum = K")
+        if not 3 <= ni + na + 1 or n_sites > 4096:
+            raise ValueError("BigSite requires L >= 3 and K <= 4096 (native SiteIndex capacity)")
+        if spin != 0 or not ni <= n_elec <= ni + na:
+            raise ValueError("Expected a spinor CAS reference with 0 <= N - inactive <= active and spin=0")
+        if orb_sym is not None and (len(orb_sym) != n_sites or any(x != 0 for x in orb_sym)):
+            raise ValueError("BigSite requires K physical C1 orbital labels")
+        for name in ("SpinorFockBigSite", "HamiltonianQCBigSite", "DMRGBigSite"):
+            if not hasattr(self.bw.bs, name):
+                raise RuntimeError("Local block2 lacks %s; rebuild the original extension "
+                                   "with SGF, COMPLEX and BIG_SITE" % name)
+        budget = operator.index(spec.get("max_operator_bytes", 1 << 30))
+        if not 0 < budget < (1 << 64):
+            raise ValueError("max_operator_bytes must be a positive uint64 byte budget")
+        return dict(side="right", n_inactive=ni, n_active=na, n_external=nv,
+                    mrci_order=2, max_operator_bytes=budget)
+
+    def _require_big_site_ready(self):
+        if not self._big_site_ready:
+            raise RuntimeError("BigSite is pending: call get_qc_mpo with full spinor integrals first")
+        if self._big_site_hamil.mu != 0:
+            raise RuntimeError("Changing BigSite mu after operator construction is unsupported; use mu=0")
+
+    def _get_mps_basis(self):
+        if self._big_site_layout is None:
+            return self.ghamil.basis
+        self._require_big_site_ready()
+        return self._big_site_hamil.basis
+
+    def get_big_site_info(self):
+        """Return layout, readiness and native allocated operator bytes."""
+        if self._big_site_layout is None:
+            return None
+        ready = self._big_site_ready
+        families = ("total", "H", "R/RD", "P/PD", "Q", "normal")
+        statistics = list(self._big_site_right.operator_statistics()) if ready else None
+        return dict(
+            self.big_site_layout, n_orbitals=self.n_orbitals, n_sites=self.n_sites,
+            state="ready" if ready else "pending", site_map=self.site_map,
+            sector_dimensions=list(self._big_site_right.sector_dimensions()) if ready else None,
+            operator_bytes=dict(zip(families, self._big_site_right.operator_storage())) if ready else None,
+            operator_counts=dict(zip(families, statistics[:6])) if ready else None,
+            operator_nnz=dict(zip(families, statistics[6:])) if ready else None,
+            integrals=self._big_site_integrals,
+        )
+
+    def _validate_big_site_mps(self, mps):
+        self._require_big_site_ready()
+        if mps.n_sites != self.n_sites or mps.info.n_sites != self.n_sites:
+            raise ValueError("MPS length does not match the BigSite layout")
+        targets = list(mps.info.targets) if isinstance(mps.info, self.bw.brs.MultiMPSInfo) else [mps.info.target]
+        if targets != [self.target] or mps.info.vacuum != self.vacuum:
+            raise ValueError("BigSite MPS must have the configured vacuum and one electron-number target")
+        expected = self._get_mps_basis()
+        if len(mps.info.basis) != len(expected) or any(
+            [(bz.quanta[i], bz.n_states[i]) for i in range(bz.n)]
+            != [(ez.quanta[i], ez.n_states[i]) for i in range(ez.n)]
+            for bz, ez in zip(mps.info.basis, expected)
+        ):
+            raise ValueError("MPS basis does not match the native BigSite basis")
+
+    def _native_mps_format(self):
+        import hashlib
+        import sys
+
+        bw = self.bw
+        if not hasattr(self, "_big_site_binary_sha256"):
+            digest = hashlib.sha256()
+            with open(bw.b.__file__, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            self._big_site_binary_sha256 = digest.hexdigest()
+        return dict(
+            symmetry="SGFCPX", scalar="complex128", byteorder=sys.byteorder,
+            bond_bits=32 if bw.b.VectorUBond is bw.b.VectorUInt32 else 16 if bw.b.VectorUBond is bw.b.VectorUInt16 else 8,
+            block2_sha256=self._big_site_binary_sha256,
+        )
+
+    def _rr_manifest_identity(self, manifest):
+        import hashlib
+        import json
+        import math
+        import re
+
+        if self.symm_type != SymmetryTypes.SGFCPX or self.pg != "c1":
+            raise ValueError("RR requires native SGFCPX/C1")
+        if not hasattr(self.bw.bs, "RenormalizedResidueSpace"):
+            raise RuntimeError("Rebuild the original block2 extension with native RR support")
+        data = json.loads(json.dumps(manifest, allow_nan=False))
+        required = {"schema", "symmetry", "dtype", "n_elec", "n_roots", "weights",
+                    "orbital_basis_id", "parent_integral_id", "model_integral_id",
+                    "internal_spinor_ids", "buffer_spinor_ids", "n_inactive_spinors",
+                    "n_active_spinors", "sd_limits", "ecore_convention", "integral_convention_id",
+                    "source_mps_tags", "source_root_energies", "source_root_residuals", "model_bond_schedule"}
+        if not isinstance(data, dict) or not required <= data.keys():
+            raise ValueError("Incomplete RR chemical manifest")
+        if (data["schema"] != "block2-spinor-rr-basis-v1" or data["symmetry"] != "SGF"
+                or data["dtype"] != "complex128"):
+            raise ValueError("Unsupported RR manifest schema, symmetry or dtype")
+        for key in ("orbital_basis_id", "parent_integral_id", "model_integral_id"):
+            if not isinstance(data[key], str) or not re.fullmatch(r"[0-9a-f]{64}", data[key]):
+                raise ValueError("RR %s must be an actual SHA-256 fingerprint" % key)
+        for key in ("n_elec", "n_roots", "n_inactive_spinors", "n_active_spinors"):
+            if type(data[key]) is not int or data[key] < 0:
+                raise ValueError("Invalid RR electron/root/orbital count")
+        ni, na, nr = (data[k] for k in ("n_inactive_spinors", "n_active_spinors", "n_roots"))
+        if ni > 2 or na < 1 or nr < 1 or not ni <= data["n_elec"] <= ni + na:
+            raise ValueError("Invalid RR correlated inactive/active partition")
+        internal, buffer = data["internal_spinor_ids"], data["buffer_spinor_ids"]
+        if (not isinstance(internal, list) or not isinstance(buffer, list) or len(internal) != ni + na
+                or any(type(i) is not int or i < 0 for i in internal + buffer)
+                or len(set(internal + buffer)) != len(internal + buffer)):
+            raise ValueError("RR spinor identities must be distinct nonnegative integers")
+        weights = data["weights"]
+        if (not isinstance(weights, list) or len(weights) != nr
+                or any(type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights)
+                or abs(sum(weights) - 1) > 1E-12):
+            raise ValueError("RR requires positive normalized root weights")
+        if (data["sd_limits"] != {"inactive_holes": 2, "external_particles": 2}
+                or data["ecore_convention"] != "full-correlation-space-constant-added-once"
+                or data["integral_convention_id"] != "complex-chemist-full-v1"):
+            raise ValueError("RR projector or integral convention mismatch")
+        if (not isinstance(data["source_mps_tags"], list) or not data["source_mps_tags"]
+                or any(not isinstance(tag, str) or not tag for tag in data["source_mps_tags"])
+                or len(set(data["source_mps_tags"])) != len(data["source_mps_tags"])):
+            raise ValueError("RR manifest requires actual source MPS tags")
+        for key in ("source_root_energies", "source_root_residuals"):
+            values = data[key]
+            if values is not None and (not isinstance(values, list) or len(values) != nr
+                    or any(type(v) not in (int, float) or not math.isfinite(v)
+                           or (key.endswith("residuals") and v < 0) for v in values)):
+                raise ValueError("Invalid RR root diagnostics")
+        if (not isinstance(data["model_bond_schedule"], list)
+                or any(type(m) is not int or m <= 0 for m in data["model_bond_schedule"])):
+            raise ValueError("Invalid RR training bond schedule")
+        native = self._native_mps_format()
+        if "native_build" in data and data["native_build"] != native:
+            raise ValueError("RR native build/ABI mismatch")
+        data["native_build"] = native
+        layout = self._big_site_layout
+        if layout is not None and (layout["n_inactive"] != ni or layout["n_active"] != na
+                                   or self.n_elec != data["n_elec"]):
+            raise ValueError("RR internal partition differs from this driver")
+        identity = self.bw.bs.RRSpaceIdentity()
+        identity.orbital_basis_id = data["orbital_basis_id"]
+        identity.parent_integral_id = data["parent_integral_id"]
+        projector = {k: data[k] for k in ("n_elec", "n_inactive_spinors", "n_active_spinors",
+                    "sd_limits", "ecore_convention", "integral_convention_id")}
+        identity.projector_id = hashlib.sha256(json.dumps(projector, sort_keys=True).encode()).hexdigest()
+        identity.native_build_id = native["block2_sha256"]
+        identity.n_elec = data["n_elec"]
+        identity.internal_spinor_ids = self.bw.b.VectorInt(internal)
+        return data, identity
+
+    def extract_rr_basis(self, ket, roots=None, tag="RR-MODEL", dependency_tol=1E-12,
+                         extraction_tol=1E-12, manifest=None):
+        """Extract all native roots into an owned internal RR space without changing ket."""
+        import uuid
+        import weakref
+
+        data, identity = self._rr_manifest_identity(manifest)
+        for key in ("basis_id", "native_bytes", "complete", "source_summary",
+                    "source_record_count", "space_kind", "parents", "merge", "extraction"):
+            data.pop(key, None)
+        states = list(ket) if isinstance(ket, (list, tuple)) else [ket]
+        if not states:
+            raise ValueError("RR extraction requires at least one MPS")
+        for state in states:
+            self._validate_big_site_mps(state)
+        if len(states) > 1 and any(isinstance(state, self.bw.bs.MultiMPS) for state in states):
+            raise ValueError("An RR MPS list must contain single-root states")
+        multi = len(states) == 1 and isinstance(states[0], self.bw.bs.MultiMPS)
+        nr = states[0].nroots if multi else len(states)
+        weights = list(states[0].weights) if multi else data["weights"]
+        if roots is not None and list(roots) != list(range(nr)):
+            raise ValueError("RR extraction currently requires all source roots in order")
+        if (data["n_roots"] != nr or data["weights"] != weights
+                or data["source_mps_tags"] != [state.info.tag for state in states]
+                or len(data["buffer_spinor_ids"]) != self._big_site_layout["n_external"]
+                or data["model_integral_id"] != self._big_site_integrals["sha256"]):
+            raise ValueError("RR manifest does not describe this native model MPS/Hamiltonian")
+        self._check_big_site_new_tag(tag)
+        options = self.bw.bs.RRRankOptions()
+        options.dependency_abs = options.dependency_rel = dependency_tol
+        options.extraction_abs = options.extraction_rel = extraction_tol
+        options.validate()
+        source_id = data["model_integral_id"] + ":" + ":".join(state.info.tag for state in states)
+        def extract():
+            return self.bw.bs.RenormalizedResidueSpace.extract_many(
+                states, identity, source_id, tag + "." + uuid.uuid4().hex, options)
+
+        if self.mpi is None:
+            result = extract()
+        else:
+            from pathlib import Path
+            transfer = Path(self.scratch) / (tag + ".rr-transfer.bin")
+            def publish():
+                if transfer.exists():
+                    raise FileExistsError("RR transfer checkpoint already exists")
+                extract().save_data(str(transfer))
+            self._big_site_root_action(publish)
+            try:
+                result = self._big_site_collective_action(
+                    lambda: self.bw.bs.RenormalizedResidueSpace.load_data(
+                        str(transfer), identity, self.stack_mem))
+            finally:
+                self._big_site_root_action(transfer.unlink)
+        data["extraction"] = dict(dependency_tol=dependency_tol, extraction_tol=extraction_tol,
+                                  intentional_rr_truncation=0.0)
+        if not hasattr(self, "_rr_manifests"):
+            self._rr_manifests = weakref.WeakKeyDictionary()
+        self._rr_manifests[result] = data
+        return result
+
+    def save_rr_basis(self, rr, directory):
+        """Publish a new RR checkpoint by writing its completion manifest last."""
+        self._big_site_root_action(lambda: self._save_rr_basis_root(rr, directory))
+        if self.mpi is not None:
+            import json
+            from pathlib import Path
+            self._rr_manifests[rr] = json.loads((Path(directory) / "manifest.json").read_text())
+
+    def _save_rr_basis_root(self, rr, directory):
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import uuid
+
+        if not hasattr(self, "_rr_manifests") or rr not in self._rr_manifests:
+            raise ValueError("RR space needs its extraction/load manifest before saving")
+        data, _ = self._rr_manifest_identity(self._rr_manifests[rr])
+        rr.validate()
+        destination = Path(directory)
+        destination.mkdir(parents=True, exist_ok=False)
+        temporary = destination / ("basis." + uuid.uuid4().hex + ".partial")
+        rr.save_data(str(temporary))
+        digest = hashlib.sha256()
+        with temporary.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+            os.fsync(stream.fileno())
+        data.update(basis_id=digest.hexdigest(), native_bytes=temporary.stat().st_size,
+                    source_record_count=rr.n_sources, source_summary=list(rr.source_summary), complete=True)
+        temporary.replace(destination / "basis.bin")
+        manifest_path = destination / ("manifest." + uuid.uuid4().hex + ".partial")
+        with manifest_path.open("x") as stream:
+            json.dump(data, stream, sort_keys=True, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        manifest_path.replace(destination / "manifest.json")
+        self._rr_manifests[rr] = data
+
+    def load_rr_basis(self, directory, max_native_bytes=None):
+        """Load a complete RR bundle after checking chemical identity, ABI and content hash."""
+        import hashlib
+        import json
+        import operator
+        from pathlib import Path
+        import weakref
+
+        directory = Path(directory)
+        manifest_path = directory / "manifest.json"
+        if manifest_path.is_symlink() or manifest_path.stat().st_size > (1 << 24):
+            raise ValueError("Invalid RR manifest file")
+        with manifest_path.open() as stream:
+            data = json.load(stream)
+        data, identity = self._rr_manifest_identity(data)
+        path = directory / "basis.bin"
+        budget = operator.index(self.stack_mem // 4 if max_native_bytes is None else max_native_bytes)
+        if (data.get("complete") is not True or path.is_symlink() or budget <= 0
+                or type(data.get("native_bytes")) is not int or not 0 < data["native_bytes"] <= budget
+                or path.stat().st_size != data["native_bytes"]):
+            raise ValueError("Incomplete RR checkpoint or native payload exceeds read budget")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        if data.get("basis_id") != digest.hexdigest():
+            raise ValueError("RR checkpoint content fingerprint mismatch")
+        result = self.bw.bs.RenormalizedResidueSpace.load_data(str(path), identity, budget)
+        if result.n_sources != data.get("source_record_count", data["n_roots"]):
+            raise ValueError("RR manifest/native source root count mismatch")
+        if not hasattr(self, "_rr_manifests"):
+            self._rr_manifests = weakref.WeakKeyDictionary()
+        self._rr_manifests[result] = data
+        return result
+
+    def _rr_content_id(self, rr):
+        import hashlib
+        from pathlib import Path
+        import uuid
+
+        if not hasattr(self, "_rr_manifests") or rr not in self._rr_manifests:
+            raise ValueError("Load or extract each RR input with this driver before merging")
+        data = self._rr_manifests[rr]
+        if "basis_id" not in data:
+            temporary = Path(self.scratch) / ("rr-identity-" + uuid.uuid4().hex + ".partial")
+            try:
+                rr.save_data(str(temporary))
+                digest = hashlib.sha256()
+                with temporary.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(chunk)
+                data["basis_id"] = digest.hexdigest()
+                data["native_bytes"] = temporary.stat().st_size
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+        return data["basis_id"]
+
+    def merge_rr_bases(self, models, protected_basis, dependency_tol=1E-12,
+                       truncation_tol=0.0, rank_caps=None, tag="RR-UNION"):
+        """Union native RR spaces while explicitly protecting the CAS reference subspace.
+
+        Source maps refer to the identified input RR bases. Physical-state error
+        bounds also include errors incurred before this merge.
+        """
+        import copy
+
+        models = list(models)
+        if not models:
+            raise ValueError("RR merge requires at least one model")
+        reference_id = self._rr_content_id(protected_basis)
+        data, _ = self._rr_manifest_identity(self._rr_manifests[protected_basis])
+        self._check_big_site_new_tag(tag)
+        unique, ids, parents = [], [], []
+        for model in models:
+            basis_id = self._rr_content_id(model)
+            if basis_id in ids:
+                continue
+            protected_basis.require_compatible(model)
+            unique.append(model); ids.append(basis_id)
+            parents.append(dict(role="model", manifest=copy.deepcopy(self._rr_manifests[model])))
+        parents.append(dict(role="reference", manifest=copy.deepcopy(self._rr_manifests[protected_basis])))
+        caps = {} if rank_caps is None else dict(rank_caps)
+        if any(type(q) is not int or q < 0 or type(rank) is not int or rank < 0 for q, rank in caps.items()):
+            raise ValueError("RR caps must map nonnegative particle numbers to nonnegative ranks")
+        options = self.bw.bs.RRRankOptions()
+        options.dependency_abs = options.dependency_rel = dependency_tol
+        options.rr_truncation = truncation_tol
+        options.validate()
+        result = self.bw.bs.RenormalizedResidueSpace.merge(unique, protected_basis,
+            ids + [reference_id], options, caps)
+        for key in ("basis_id", "native_bytes", "complete", "source_summary", "source_record_count"):
+            data.pop(key, None)
+        data.update(space_kind="merged", parents=parents, model_integral_id=data["parent_integral_id"],
+                    buffer_spinor_ids=[], source_root_energies=None, source_root_residuals=None,
+                    model_bond_schedule=[], source_record_count=result.n_sources,
+                    source_mps_tags=[parent["role"] + ":" + parent["manifest"]["basis_id"] + ":" + name
+                                     for parent in parents for name in parent["manifest"]["source_mps_tags"]],
+                    merge=dict(dependency_tol=dependency_tol, truncation_tol=truncation_tol,
+                               rank_caps=caps, tag=tag, protected_loss_tol=options.protected_loss_tol,
+                               column_semantics="input-RR-basis", state_error_semantics="absolute-norm-upper-bound"))
+        self._rr_manifests[result] = data
+        return result
+
+    def _rr_endpoint_preflight(self, rr, nroots, memory_limit_bytes, davidson_max_space=0):
+        """Check endpoint/index capacity from sector metadata before loading any roots."""
+        ranks = dict(rr.sector_ranks)
+        external = self._get_mps_basis()[-1]
+        dimension = sum(int(ranks.get(self.n_elec - external.quanta[i].n, 0)) *
+                        int(external.n_states[i]) for i in range(external.n))
+        blas_limit = (1 << (31 if self.bw.b.VectorMKLInt is self.bw.b.VectorInt else 63)) - 1
+        # SparseMatrixInfo block offsets remain uint32 even with LARGE_BOND/ILP64.
+        if dimension < nroots or dimension > min((1 << 32) - 1, blas_limit):
+            raise RuntimeError("RR endpoint dimension exceeds root or native index capacity: %d" % dimension)
+        if davidson_max_space and dimension > blas_limit // davidson_max_space:
+            raise RuntimeError("RR endpoint Davidson workspace exceeds BLAS index capacity")
+        vectors = nroots + (2 * davidson_max_space + 4 if davidson_max_space else 0)
+        required = dimension * 16 * vectors
+        if required > memory_limit_bytes:
+            raise RuntimeError("RR endpoint workspace requires %d bytes, budget is %d" %
+                               (required, memory_limit_bytes))
+        return dict(dimension=dimension, endpoint_roots_bytes=dimension * 16 * nroots,
+                    workspace_estimate_bytes=required)
+
+    def _rr_solver_storage_estimate(self, mpo, ket, rr, endpoint):
+        """Conservative dense internal-environment estimates for the fixed left prefix."""
+        from pathlib import Path
+
+        dimensions = []
+        for site in range(ket.center + 1):
+            info = self.bw.brs.StateInfo()
+            info.load_data(ket.info.get_filename(True, site, self.scratch))
+            dimensions.append(sum(int(info.n_states[i]) for i in range(info.n)))
+        retained = blocking = largest_fused = 0
+        for site in range(ket.center):
+            mpo.load_left_operators(site)
+            loaded_schemer = False
+            try:
+                count = len(mpo.left_operator_names[site].data)
+                if mpo.schemer is not None and mpo.schemer.left_trans_site == site:
+                    mpo.load_schemer()
+                    loaded_schemer = True
+                    count += len(mpo.schemer.left_new_operator_names.data)
+                physical = sum(int(ket.info.basis[site].n_states[i])
+                               for i in range(ket.info.basis[site].n))
+                fused = dimensions[site] * physical
+                largest_fused = max(largest_fused, fused * fused)
+                blocking = max(blocking, count * fused * fused * 16)
+                retained += count * dimensions[site + 1] ** 2 * 16
+            finally:
+                if loaded_schemer:
+                    mpo.unload_schemer()
+                mpo.unload_left_operators(site)
+        prefix = sum(Path(ket.get_filename(i)).stat().st_size for i in range(ket.center))
+        self._rr_content_id(rr)
+        native_rr = self._rr_manifests[rr]["native_bytes"]
+        operators = int(self._big_site_right.operator_storage()[0])
+        threading = self.bw.b.Global.threading
+        threads = max(1, threading.n_threads_global, threading.n_threads_op, threading.n_threads_quanta)
+        # Include one endpoint-sized work vector and an internal matrix per worker.
+        workers = threads * (endpoint["dimension"] + largest_fused) * 16
+        components = dict(endpoint_workspace=endpoint["workspace_estimate_bytes"],
+                          rr_native_payload=native_rr, frozen_prefix=prefix,
+                          fcidump_integrals=int(self._big_site_fcidump.total_memory) * 16,
+                          big_site_operators=operators, left_environments_dense=retained,
+                          largest_untruncated_environment_dense=blocking,
+                          thread_workspace=workers)
+        return dict(components_bytes=components, estimated_bytes=sum(components.values()),
+                    method="dense internal sector upper estimates; sparse external operators",
+                    excludes="caller-owned input arrays, Python/runtime objects, allocator overhead, BLAS runtime caches")
+
+    def get_rr_mps(self, rr, nroots=None, tag="RR-FINAL", guess="reference"):
+        """Embed protected reference roots in the fixed RR prefix and full external basis.
+
+        No bond dimension, sweep or truncation is applied to the frozen prefix.
+        """
+        from pathlib import Path
+
+        self._require_big_site_ready()
+        if not hasattr(self, "_rr_manifests") or rr not in self._rr_manifests:
+            raise ValueError("RR space must be extracted or loaded by this driver")
+        data, _ = self._rr_manifest_identity(self._rr_manifests[rr])
+        if guess != "reference" or data.get("space_kind") != "merged":
+            raise ValueError("RR MPS requires a merged space and protected reference guess")
+        if nroots is None:
+            nroots = data["n_roots"]
+        if type(nroots) is not int or nroots != data["n_roots"]:
+            raise ValueError("RR nroots must match all protected reference roots")
+        if data["parent_integral_id"] != self._big_site_integrals["sha256"]:
+            raise ValueError("RR final MPS requires the full parent Hamiltonian")
+        self._check_big_site_new_tag(tag)
+        self._rr_endpoint_preflight(rr, nroots, self.stack_mem)
+        ket = rr.make_mps(self._get_mps_basis()[-1], data["weights"], tag)
+        self._validate_big_site_mps(ket)
+        paths = [ket.get_filename(i) for i in range(-1, ket.n_sites)]
+        paths += [ket.get_wfn_filename(i, self.scratch) for i in range(ket.nroots)]
+        paths += [ket.info.get_filename(left, i, self.scratch) for left in (True, False)
+                  for i in range(ket.n_sites + 1)]
+        if any(Path(path).exists() or Path(path).is_symlink() for path in paths):
+            raise FileExistsError("Refusing to replace existing RR native checkpoint files")
+        if self.mpi is not None:
+            self.mpi.barrier()
+        ket.info.save_mutable()
+        ket.save_mutable()
+        if self.mpi is not None:
+            self.mpi.barrier()
+        self._register_rr_mps(ket, rr)
+        self._write_big_site_manifest(ket)
+        ket.deallocate()
+        return ket
+
+    def _rr_prefix_fingerprints(self, ket, directory=None):
+        import hashlib
+
+        hashes = []
+        for i in range(ket.center):
+            digest = hashlib.sha256()
+            with open(ket.get_filename(i, self.scratch if directory is None else str(directory)), "rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            hashes.append(digest.hexdigest())
+        return hashes
+
+    def _register_rr_mps(self, ket, rr, expected=None):
+        import weakref
+
+        hashes = self._rr_prefix_fingerprints(ket)
+        if expected is not None and hashes != expected:
+            raise ValueError("RR frozen prefix fingerprint mismatch")
+        if not hasattr(self, "_rr_mps_spaces"):
+            self._rr_mps_spaces = weakref.WeakKeyDictionary()
+            self._rr_mps_prefix_hashes = weakref.WeakKeyDictionary()
+        self._rr_mps_spaces[ket] = rr
+        self._rr_mps_prefix_hashes[ket] = hashes
+
+    def rr_mrci(self, mpo, ket, residual_tol=1E-9, max_iter=300,
+                davidson_min_space=12, davidson_max_space=36,
+                memory_limit_bytes=None, iprint=1):
+        """Solve the full right endpoint in a fixed RR space using native Davidson."""
+        import operator
+        import numpy as np
+
+        def prepare():
+            self._validate_big_site_mps(ket)
+            if not hasattr(self, "_rr_mps_spaces") or ket not in self._rr_mps_spaces:
+                raise ValueError("Use get_rr_mps to construct a fixed RR endpoint")
+            if mpo.n_sites != self.n_sites or mpo.hamil != self._big_site_hamil:
+                raise ValueError("RR MPO must use this driver's full BigSite Hamiltonian")
+            rr = self._rr_mps_spaces[ket]
+            rr.validate()
+            data = self._rr_manifests[rr]
+            if data["parent_integral_id"] != self._big_site_integrals["sha256"]:
+                raise ValueError("RR parent Hamiltonian changed")
+            options = self.bw.bs.RRMRCIOptions()
+            options.residual_tol = residual_tol
+            options.max_iter = operator.index(max_iter)
+            options.davidson_min_space = operator.index(davidson_min_space)
+            options.davidson_max_space = operator.index(davidson_max_space)
+            options.memory_limit_bytes = self.stack_mem if memory_limit_bytes is None else operator.index(memory_limit_bytes)
+            options.iprint = operator.index(iprint)
+            options.validate(ket.nroots)
+            preflight = self._rr_endpoint_preflight(rr, ket.nroots, options.memory_limit_bytes,
+                                                    options.davidson_max_space)
+            storage = self._rr_solver_storage_estimate(mpo, ket, rr, preflight)
+            if storage["estimated_bytes"] > options.memory_limit_bytes:
+                raise RuntimeError("RR estimated native storage requires %d bytes, budget is %d" %
+                                   (storage["estimated_bytes"], options.memory_limit_bytes))
+            before = self._rr_prefix_fingerprints(ket)
+            if before != self._rr_mps_prefix_hashes[ket]:
+                raise ValueError("RR frozen prefix changed since construction or restart")
+            return rr, data, options, preflight, storage, before
+
+        rr, data, options, preflight, storage, before = self._big_site_collective_action(prepare)
+        self._rr_result = None
+        result = self.bw.bs.solve_rr_mrci(mpo, ket, options, "RR-" + ket.info.tag)
+        result.update(basis_id=self._rr_content_id(rr), n_roots=ket.nroots,
+                      parent_integral_id=data["parent_integral_id"], residual_tol=residual_tol,
+                      residual_scope="projected_rr", full_sd_residual="not_measured",
+                      endpoint_preflight=preflight,
+                      native_storage_estimate=storage,
+                      davidson_type="Normal", prefix_sha256=before,
+                      prefix_unchanged=self._rr_prefix_fingerprints(ket) == before)
+        self._rr_result = result
+        if not result["prefix_unchanged"]:
+            raise RuntimeError("RR solve modified the fixed prefix")
+        if not result["converged"]:
+            raise RuntimeError("RR solve failed residual/Gram/Hermiticity checks; see get_rr_results()")
+        self._write_big_site_manifest(ket)
+        return np.array(result["energies"], dtype=float)
+
+    def get_rr_results(self):
+        """Return an independent JSON-serializable snapshot of the latest RR solve."""
+        import copy
+
+        if getattr(self, "_rr_result", None) is None:
+            raise RuntimeError("No RR solve diagnostics are available")
+        return copy.deepcopy(self._rr_result)
+
+    def _big_site_checkpoint_identity(self):
+        return dict(
+            self._native_mps_format(), format="block2-native-spinor-big-site-v1",
+            layout={k: v for k, v in self._big_site_layout.items() if k != "max_operator_bytes"},
+            n_orbitals=self.n_orbitals, n_sites=self.n_sites, n_elec=self.n_elec,
+            basis=[[(q.n, q.pg, dim) for q, dim in bz.items()] for bz in self.basis],
+            integral_sha256=self._big_site_integrals["sha256"],
+            external_basis_order="colex-0-1-2-v1",
+        )
+
+    def _check_big_site_new_tag(self, tag):
+        self._big_site_root_action(lambda: self._check_big_site_new_tag_root(tag))
+
+    def _check_big_site_new_tag_root(self, tag):
+        from pathlib import Path
+
+        if not isinstance(tag, str) or not tag or Path(tag).name != tag or tag in (".", ".."):
+            raise ValueError("BigSite MPS tag must be a single nonempty filename component")
+        if any((Path(self.scratch) / (tag + suffix)).exists() for suffix in ("-mps_info.bin", "-big_site.json")):
+            raise FileExistsError("Refusing to replace existing BigSite MPS tag %s" % tag)
+
+    def _big_site_collective_action(self, action):
+        """Finish local setup on every rank or propagate its first error collectively."""
+        if self.mpi is None:
+            return action()
+        import numpy as np
+
+        result, error = None, ""
+        self.mpi.barrier()
+        try:
+            result = action()
+        except Exception as exc:
+            error = "%s: %s" % (type(exc).__name__, exc)
+        failed = np.zeros(self.mpi.size, dtype=np.float64)
+        failed[self.mpi.rank] = bool(error)
+        self.mpi.reduce_sum(failed, self.mpi.root)
+        self.mpi.broadcast(failed, self.mpi.root)
+        owners = np.flatnonzero(failed)
+        if len(owners):
+            owner = int(owners[0])
+            payload = np.array(list(error.encode("utf-8")), dtype=np.int32)
+            length = np.array([payload.size], dtype=np.int64)
+            self.mpi.broadcast(length, owner)
+            if self.mpi.rank != owner:
+                payload = np.zeros(int(length[0]), dtype=np.int32)
+            self.mpi.broadcast(payload, owner)
+            raise RuntimeError("BigSite MPI rank %d setup failed: %s" %
+                               (owner, bytes(payload.tolist()).decode("utf-8")))
+        return result
+
+    def _big_site_root_action(self, action):
+        return self._big_site_collective_action(
+            lambda: action() if self.mpi is None or self.mpi.rank == self.mpi.root else None)
+
+    def _write_big_site_manifest(self, mps, directory=None):
+        self._big_site_root_action(lambda: self._write_big_site_manifest_root(mps, directory))
+
+    def _write_big_site_manifest_root(self, mps, directory=None):
+        import hashlib
+        import json
+        from pathlib import Path
+        import uuid
+
+        self._validate_big_site_mps(mps)
+        archival = directory is not None
+        directory = Path(self.scratch if directory is None else directory)
+        tag = mps.info.tag
+        info_path = directory / (tag + "-mps_info.bin")
+        if not archival:
+            mps.save_data()
+            mps.info.save_data(str(info_path))
+        paths = [info_path, Path(mps.get_filename(-1, str(directory)))]
+        paths.extend(Path(mps.get_filename(i, str(directory))) for i, tensor in enumerate(mps.tensors) if tensor is not None)
+        paths.extend(Path(mps.info.get_filename(left, i, str(directory))) for left in (True, False) for i in range(mps.n_sites + 1))
+        multi = isinstance(mps, self.bw.bs.MultiMPS)
+        if multi:
+            paths.extend(Path(mps.get_wfn_filename(i, str(directory))) for i in range(mps.nroots))
+        records = {}
+        for path in paths:
+            size = path.stat().st_size
+            if path.parent.resolve() != directory.resolve() or size == 0:
+                raise ValueError("BigSite checkpoint file is missing, empty or outside MPS scratch: %s" % path)
+            records[path.name] = {"bytes": size}
+        # Small native headers also detect stale center/dot metadata before loading.
+        for path in paths[:2]:
+            records[path.name]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest = dict(
+            identity=self._big_site_checkpoint_identity(), tag=tag,
+            is_multi=multi, nroots=mps.nroots if multi else 1,
+            weights=list(mps.weights) if multi else [1.0],
+            dot=mps.dot, center=mps.center, canonical_form=mps.canonical_form,
+            files=records, complete=True,
+        )
+        if hasattr(self, "_rr_mps_spaces") and mps in self._rr_mps_spaces:
+            hashes = self._rr_prefix_fingerprints(mps, directory)
+            if hashes != self._rr_mps_prefix_hashes[mps]:
+                raise ValueError("Refusing to save a modified RR frozen prefix")
+            manifest["rr"] = dict(basis_id=self._rr_content_id(self._rr_mps_spaces[mps]),
+                                  prefix_sha256=hashes, integrity_version=1)
+            for i, digest in enumerate(hashes):
+                records[Path(mps.get_filename(i, str(directory))).name]["sha256"] = digest
+            # Detect interrupted same-size root writes before native restart.
+            for path in paths:
+                if "sha256" not in records[path.name]:
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1 << 20), b""):
+                            digest.update(chunk)
+                    records[path.name]["sha256"] = digest.hexdigest()
+        destination = directory / (tag + "-big_site.json")
+        temporary = destination.with_name(destination.name + "." + uuid.uuid4().hex + ".partial")
+        with temporary.open("x") as stream:
+            json.dump(manifest, stream, sort_keys=True)
+            stream.write("\n")
+        temporary.replace(destination)
+
+    def _refresh_big_site_manifest(self, mps):
+        if self._big_site_layout is not None and mps.n_sites == self.n_sites:
+            from pathlib import Path
+
+            if (Path(self.scratch) / (mps.info.tag + "-big_site.json")).is_file():
+                self._write_big_site_manifest(mps)
+
+    def _check_big_site_restart_outputs(self, ket, n_sweeps):
+        from pathlib import Path
+
+        directories = []
+        if self.frame.restart_dir:
+            directories.append(Path(self.frame.restart_dir))
+        if self.frame.restart_dir_per_sweep:
+            directories.extend(Path(self.frame.restart_dir_per_sweep + ".%d" % i) for i in range(n_sweeps))
+        for directory in directories:
+            if directory.resolve() == Path(self.scratch).resolve():
+                raise ValueError("BigSite checkpoint archive must differ from live scratch")
+            if any((directory / name).exists() for name in (
+                ket.info.tag + "-mps_info.bin", ket.info.tag + "-big_site.json",
+                Path(ket.get_filename(-1)).name)):
+                raise FileExistsError("Refusing to overwrite BigSite checkpoint tag %s in %s" % (ket.info.tag, directory))
+
+    def _archive_big_site_manifests(self, ket, n_sweeps):
+        from pathlib import Path
+
+        bw = self.bw
+        if self.frame.restart_dir:
+            directory = self.frame.restart_dir
+            # Recopy the final image after the original driver updates dot/info.
+            ket.info.copy_mutable(directory)
+            ket.copy_data(directory)
+            self._write_big_site_manifest(ket, directory)
+        if self.frame.restart_dir_per_sweep:
+            for i in range(n_sweeps):
+                directory = Path(self.frame.restart_dir_per_sweep + ".%d" % i)
+                if not directory.is_dir():
+                    continue
+                # These are this solve's own native copies, with a known ABI.
+                info = bw.brs.MultiMPSInfo(0) if isinstance(ket, bw.bs.MultiMPS) else bw.brs.MPSInfo(0)
+                info.load_data(str(directory / (ket.info.tag + "-mps_info.bin")))
+                state = bw.bs.MultiMPS(info) if isinstance(ket, bw.bs.MultiMPS) else bw.bs.MPS(info)
+                previous = self.frame.mps_dir
+                try:
+                    self.frame.mps_dir = str(directory)
+                    state.load_data()  # Header only; tensor data stay on disk.
+                finally:
+                    self.frame.mps_dir = previous
+                self._write_big_site_manifest(state, directory)
+                info.deallocate()
+
+    def _read_big_site_manifest(self, tag, nroots):
+        import hashlib
+        import json
+        from pathlib import Path
+
+        self._require_big_site_ready()
+        directory = Path(self.scratch)
+        if not isinstance(tag, str) or not tag or Path(tag).name != tag or tag in (".", ".."):
+            raise ValueError("Invalid BigSite MPS tag")
+        with (directory / (tag + "-big_site.json")).open() as stream:
+            manifest = json.load(stream)
+        # JSON-normalize tuples before comparing an in-memory layout to disk.
+        identity = json.loads(json.dumps(self._big_site_checkpoint_identity()))
+        if manifest.get("identity") != identity or manifest.get("complete") is not True:
+            raise ValueError("BigSite checkpoint layout, basis, integrals or binary build is incompatible/incomplete")
+        expected_multi = True if "rr" in manifest else nroots != 1
+        if manifest.get("tag") != tag or manifest.get("nroots") != nroots or manifest.get("is_multi") != expected_multi:
+            raise ValueError("BigSite checkpoint root count/type does not match load_mps")
+        records = manifest.get("files")
+        if not isinstance(records, dict) or tag + "-mps_info.bin" not in records:
+            raise ValueError("Incomplete BigSite checkpoint file inventory")
+        if "rr" in manifest and (manifest["rr"].get("integrity_version") != 1
+                or any("sha256" not in record for record in records.values())):
+            raise ValueError("RR checkpoint lacks complete integrity metadata; regenerate it from its RR basis")
+        for name, record in records.items():
+            if Path(name).name != name:
+                raise ValueError("Invalid BigSite checkpoint filename")
+            path = directory / name
+            if not path.is_file() or path.stat().st_size != record.get("bytes"):
+                raise ValueError("BigSite checkpoint file is missing or truncated: %s" % name)
+            if "sha256" in record:
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != record["sha256"]:
+                    raise ValueError("Stale or corrupt BigSite checkpoint header/tensor: %s" % name)
+        return manifest
+
+    def _make_dmrg_solver(self, me, bond_dims, noises):
+        bw = self.bw
+        if self._big_site_layout is None:
+            return bw.bs.DMRG(me, bw.b.VectorUBond(bond_dims), bw.VectorFP(noises))
+        solver = bw.bs.DMRGBigSite(me, bw.b.VectorUBond(bond_dims), bw.VectorFP(noises))
+        solver.last_site_1site = me.dot == 2
+        solver.last_site_svd = True
+        solver.decomp_last_site = False
+        solver.exclude_skipped_energy = True
+        solver.trunc_type = solver.trunc_type | bw.b.TruncationTypes.KeepOne
+        return solver
+
+    def _prepare_big_site_sweep(self, mpo, ket, forward, proj_mpss):
+        import numpy as np
+
+        if hasattr(self, "_rr_mps_spaces") and ket in self._rr_mps_spaces:
+            raise ValueError("A fixed RR prefix must be solved with rr_mrci, not a DMRG sweep")
+        self._validate_big_site_mps(ket)
+        if mpo.n_sites != self.n_sites or mpo.hamil != self._big_site_hamil:
+            raise ValueError("MPO must use this driver's native BigSite Hamiltonian")
+        if self.frame.restart_dir_optimal_mps or self.frame.restart_dir_optimal_mps_per_sweep:
+            raise NotImplementedError("BigSite requires end-of-sweep checkpoints, not optimal-MPS checkpoints")
+        if forward is False or ket.dot not in (1, 2):
+            raise ValueError("BigSite DMRG must start with a complete forward sweep")
+        if isinstance(ket, self.bw.bs.MultiMPS):
+            weights = np.asarray(ket.weights)
+            if (len(weights) != ket.nroots or not np.isfinite(weights).all()
+                or np.any(weights <= 0) or abs(weights.sum() - 1) > 1e-12):
+                raise ValueError("BigSite SA weights must be finite, positive and sum to one")
+            if proj_mpss:
+                raise ValueError("Use plain split MPS objects for sequential projected SS")
+        for mps in proj_mpss or ():
+            self._validate_big_site_mps(mps)
+            if isinstance(mps, self.bw.bs.MultiMPS):
+                raise ValueError("SS projectors must be plain MPS objects")
+        if ket.center != 0:
+            dot = ket.dot
+            self.adjust_mps(ket, dot=1)
+            self.align_mps_center(ket, 0)
+            self.adjust_mps(ket, dot=dot)
+        for mps in proj_mpss or ():
+            self.adjust_mps(mps, dot=1)
+            self.align_mps_center(mps, 0)
+            self.adjust_mps(mps, dot=ket.dot)
+        return True
 
     def initialize_system(
         self,
@@ -907,6 +1743,7 @@ class DMRGDriver:
         left_vacuum=None,
         target=None,
         hamil_init=True,
+        big_site=None,
     ):
         """
         Set the basic information of the system. Required before invoking
@@ -963,10 +1800,25 @@ class DMRGDriver:
                 When a custom symmetry type is used and ``symm_type = SymmetryTypes.SAny``,
                 one can set this to False and manually initialize ``DMRGDriver.ghamil`` later
                 using the return value of ``DMRGDriver.get_custom_hamiltonian``.
+            big_site : dict or None
+                Opt-in right external spinor MRCISD partition. ``n_sites`` is
+                the physical spinor count K; the resulting MPS has L sites.
+                Call ``get_qc_mpo`` before accessing the basis or creating MPSs.
         """
         bw = self.bw
         import numpy as np
 
+        if self._big_site_hamil is not None:
+            raise RuntimeError("Cannot replace a ready BigSite Hamiltonian/layout; use a new driver after releasing its objects")
+        layout = None
+        if big_site is not None:
+            layout = self._initialize_big_site_system(n_sites, n_elec, spin, orb_sym, big_site)
+            if heis_twos != -1 or pauli_mode or pg_irrep not in (None, 0) or not hamil_init:
+                raise ValueError("BigSite does not support custom/Heisenberg/Pauli initialization")
+            if any(q is not None and q != self.bw.SX(0, 0) for q in (vacuum, left_vacuum)):
+                raise ValueError("BigSite requires the ordinary vacuum")
+            if target is not None and target != self.bw.SX(n_elec, 0):
+                raise ValueError("BigSite target must match n_elec in C1")
         if pg_irrep is None:
             if hasattr(self, "pg_irrep"):
                 pg_irrep = self.pg_irrep
@@ -1096,16 +1948,22 @@ class DMRGDriver:
             self.vacuum = bw.SX(0, 0, 0) if vacuum is None else vacuum
             self.target = target
             self.left_vacuum = self.vacuum if left_vacuum is None else left_vacuum
-        self.n_sites = n_sites
+        self.n_orbitals = n_sites
+        self._big_site_layout = layout
+        self._big_site_integrals = None
+        self.n_sites = n_sites if layout is None else layout["n_inactive"] + layout["n_active"] + 1
+        self.site_map = None if layout is None else tuple((i,) for i in range(self.n_sites - 1)) + (tuple(range(self.n_sites - 1, n_sites)),)
         self.heis_twos = heis_twos
         if orb_sym is None:
-            self.orb_sym = bw.VectorPG([0] * self.n_sites)
+            self.orb_sym = bw.VectorPG([0] * n_sites)
         else:
             if np.array(orb_sym).ndim == 2:
                 self.orb_sym = bw.VectorPG(list(orb_sym[0]) + list(orb_sym[1]))
             else:
                 self.orb_sym = bw.VectorPG(orb_sym)
-        if hamil_init:
+        if layout is not None:
+            self.ghamil = None
+        if hamil_init and layout is None:
             # for sany, order is 0ba2
             std_ops = {
                 "": np.array(
@@ -2945,6 +3803,7 @@ class DMRGDriver:
         import numpy as np
 
         fcidump = bw.bx.FCIDUMP()
+        n_orbitals = self.n_orbitals if self._big_site_layout is not None else self.n_sites
         swap_pg = getattr(bw.b.PointGroup, "swap_" + pg)
         fw_map = np.array([swap_pg(x) for x in range(1, 9)])
         bk_map = np.argsort(fw_map) + 1
@@ -2956,7 +3815,7 @@ class DMRGDriver:
             mg2e = tuple(x.ravel() for x in g2e)
             mg2e = (mg2e[0], mg2e[2], mg2e[1])
             fcidump.initialize_sz(
-                self.n_sites,
+                n_orbitals,
                 self.target.n,
                 self.target.twos,
                 bk_map[self.target.pg],
@@ -2970,7 +3829,7 @@ class DMRGDriver:
             else:
                 mh1e = h1e[np.tril_indices(len(h1e))]
             fcidump.initialize_su2(
-                self.n_sites,
+                n_orbitals,
                 self.target.n,
                 self.target.twos,
                 bk_map[self.target.pg],
@@ -2980,7 +3839,7 @@ class DMRGDriver:
             )
         else:
             fcidump.initialize_h1e(
-                self.n_sites,
+                n_orbitals,
                 self.target.n,
                 self.target.twos,
                 bk_map[self.target.pg],
@@ -3258,6 +4117,77 @@ class DMRGDriver:
         if iprint:
             print("integral symmetrize error = ", error)
 
+    def _make_qc_hamiltonian(self, fcidump):
+        bw = self.bw
+        if self._big_site_layout is None:
+            return bw.bs.HamiltonianQC(self.vacuum, self.n_sites, self.orb_sym, fcidump)
+        if self._big_site_hamil is not None:
+            raise RuntimeError("BigSite Hamiltonian and operators may only be constructed once")
+        if self._big_site_integrals is None:
+            raise RuntimeError("Use get_qc_mpo to validate full spinor integrals before constructing BigSite operators")
+        spec = self._big_site_layout
+        right = bw.bs.SpinorFockBigSite(
+            self.n_orbitals, spec["n_external"], True, fcidump, self.orb_sym,
+            2, spec["max_operator_bytes"],
+        )
+        rule = bw.bs.NoTransposeRule(bw.bs.RuleQC())
+        hamil = bw.bs.HamiltonianQCBigSite(
+            self.vacuum, self.n_orbitals, self.orb_sym, fcidump, None,
+            bw.bs.SimplifiedBigSite(right, rule),
+        )
+        self._big_site_fcidump = fcidump
+        self._big_site_right = right
+        self._big_site_hamil = hamil
+        return hamil
+
+    def _get_big_site_qc_mpo(self, h1e, g2e, ecore, integral_cutoff, algo_type, iprint):
+        import hashlib
+        import numpy as np
+
+        if self._big_site_hamil is not None:
+            raise RuntimeError("BigSite Hamiltonian and operators may only be constructed once")
+        k = self.n_orbitals
+        for name, array, shape in (("h1e", h1e, (k, k)), ("g2e", g2e, (k,) * 4)):
+            if not isinstance(array, np.ndarray) or array.shape != shape or array.dtype != np.complex128:
+                raise ValueError("%s must be a full complex128 spinor array with shape %s" % (name, shape))
+        if not np.isfinite(ecore) or not np.isreal(ecore):
+            raise ValueError("BigSite ecore must be finite and real")
+        if not np.isfinite(integral_cutoff) or integral_cutoff < 0:
+            raise ValueError("integral_cutoff must be finite and nonnegative")
+        if not np.isfinite(h1e).all() or not np.allclose(h1e, h1e.conj().T, atol=1e-10, rtol=0):
+            raise ValueError("BigSite h1e must be finite and Hermitian")
+        # Check full chemists' symmetries in O(K^3) temporary storage.
+        for p in range(k):
+            if (not np.isfinite(g2e[p]).all()
+                or not np.allclose(g2e[p], g2e[:, :, p, :].transpose(2, 0, 1), atol=1e-10, rtol=0)
+                or not np.allclose(g2e[p], g2e[:, p, :, :].transpose(0, 2, 1).conj(), atol=1e-10, rtol=0)):
+                raise ValueError("BigSite g2e must be finite full chemists' pqrs Coulomb integrals")
+        working_bytes = 0
+        if integral_cutoff:
+            h1e, g2e = h1e.copy(order="C"), g2e.copy(order="C")
+            working_bytes = h1e.nbytes + g2e.nbytes
+            h1e[np.abs(h1e) < integral_cutoff] = 0
+            for row in g2e:
+                row[np.abs(row) < integral_cutoff] = 0
+        elif not h1e.flags.c_contiguous or not g2e.flags.c_contiguous:
+            working_bytes = (0 if h1e.flags.c_contiguous else h1e.nbytes) + (0 if g2e.flags.c_contiguous else g2e.nbytes)
+            h1e, g2e = np.ascontiguousarray(h1e), np.ascontiguousarray(g2e)
+        digest = hashlib.sha256()
+        digest.update(np.asarray([k, self.n_elec], dtype="<i8").tobytes())
+        digest.update(np.asarray([ecore], dtype="<f8").tobytes())
+        for array in (h1e, g2e):
+            for row in array:
+                digest.update(memoryview(row).cast("B"))
+        self._big_site_integrals = dict(
+            sha256=digest.hexdigest(), eri_convention="chemist-pqrs",
+            native_bytes=h1e.nbytes + g2e.nbytes,
+            working_copy_bytes=working_bytes, integral_cutoff=float(integral_cutoff),
+        )
+        fd = self.write_fcidump(h1e, g2e, ecore=float(np.real(ecore)), pg="c1")
+        mpo = self.get_conventional_qc_mpo(fd, algo_type=algo_type, iprint=iprint)
+        self._big_site_ready = True
+        return mpo
+
     def get_conventional_qc_mpo(self, fcidump, algo_type=None, iprint=1):
         """
         Construct MPO for quantum chemistry Hamiltonian, using conventional methods.
@@ -3280,7 +4210,7 @@ class DMRGDriver:
                 The block2 MPO object.
         """
         bw = self.bw
-        hamil = bw.bs.HamiltonianQC(self.vacuum, self.n_sites, self.orb_sym, fcidump)
+        hamil = self._make_qc_hamiltonian(fcidump)
         import time
 
         tt = time.perf_counter()
@@ -3351,6 +4281,11 @@ class DMRGDriver:
             mpo : MPO
                 The block2 MPO object.
         """
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            if ancilla:
+                raise NotImplementedError("BigSite ancilla is unsupported")
+            return self.bw.bs.IdentityMPO(self._big_site_hamil)
         return self.get_mpo(
             self.expr_builder().add_term("", [], 1.0).finalize(),
             ancilla=ancilla,
@@ -3375,7 +4310,7 @@ class DMRGDriver:
         import numpy as np
 
         if n_sites is None:
-            n_sites = self.n_sites
+            n_sites = self.n_orbitals if self._big_site_layout is not None else self.n_sites
 
         if g2e.ndim == 1:
             m = n_sites * (n_sites + 1) // 2
@@ -3628,6 +4563,20 @@ class DMRGDriver:
         """
         bw = self.bw
         import numpy as np
+
+        if self._big_site_layout is not None:
+            if (para_type is not None or reorder is not None or rescale is not None
+                or normal_order_ref is not None or normal_order_single_ref is not None
+                or ancilla or simple_const or esptein_nesbet_partition):
+                raise NotImplementedError("BigSite requires unchanged full spinor integrals, no reordering, normal ordering, rescaling, ancilla or partition approximation")
+            allowed = (MPOAlgorithmTypes.Conventional | MPOAlgorithmTypes.NC
+                       | MPOAlgorithmTypes.NoTranspose | MPOAlgorithmTypes.NoRIntermed)
+            if algo_type is None:
+                algo_type = MPOAlgorithmTypes.ConventionalNC | MPOAlgorithmTypes.NoTranspose
+            if int(algo_type) & ~int(allowed) or MPOAlgorithmTypes.Conventional not in algo_type or MPOAlgorithmTypes.NC not in algo_type:
+                raise ValueError("BigSite requires the conventional NC quantum-chemistry MPO")
+            algo_type |= MPOAlgorithmTypes.NoTranspose
+            return self._get_big_site_qc_mpo(h1e, g2e, ecore, integral_cutoff, algo_type, iprint)
 
         if unpack_g2e:
             if isinstance(g2e, np.ndarray):
@@ -4103,6 +5052,9 @@ class DMRGDriver:
         bw = self.bw
         import time
 
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            raise NotImplementedError("BigSite arbitrary-expression MPOs are unvalidated; use get_qc_mpo or get_identity_mpo")
         tt = time.perf_counter()
         if left_vacuum is None:
             left_vacuum = bw.SXT.invalid
@@ -4776,6 +5728,17 @@ class DMRGDriver:
                 thrds = [1e-6] * 4 + [1e-7] * 1
             else:
                 thrds = [1e-5] * 4 + [5e-6] * 1
+        if self._big_site_layout is not None:
+            if (real_density_matrix or decomp_type not in (None, "DensityMatrix")
+                or metric_mpo is not None or stacked_mpo is not None or context_ket is not None
+                or kernel is not None or (dav_type is not None and "LeftEigen" in dav_type)):
+                raise NotImplementedError("BigSite requires native complex bra=ket, DensityMatrix on ordinary sites and no context/metric/custom kernel")
+            if n_sweeps < 1 or sweep_start != 0 or dav_max_iter <= 0:
+                raise ValueError("BigSite requires complete sweeps with a positive Davidson iteration budget")
+            if max(noises) != 0 and noise_type is not None and "Perturbative" not in noise_type:
+                raise ValueError("BigSite endpoint noise requires native perturbative directions")
+            forward = self._prepare_big_site_sweep(mpo, ket, forward, proj_mpss)
+            self._check_big_site_restart_outputs(ket, n_sweeps)
         if dav_type is not None and "LeftEigen" in dav_type:
             bra = ket.deep_copy("BRA")
         else:
@@ -4796,7 +5759,7 @@ class DMRGDriver:
             assert not cached_contraction
             assert not delayed_contraction
             assert not (bw.b.Global.threading.seq_type & bw.b.SeqTypes.Tasked)
-        dmrg = bw.bs.DMRG(me, bw.b.VectorUBond(bond_dims), bw.VectorFP(noises))
+        dmrg = self._make_dmrg_solver(me, bond_dims, noises)
         metric_me = None
         if metric_mpo is not None:
             metric_me = bw.bs.MovingEnvironment(metric_mpo, bra, ket, "METRIC")
@@ -4913,7 +5876,19 @@ class DMRGDriver:
                 dmrg.me.dot = 1
                 for ext_me in dmrg.ext_mes:
                     ext_me.dot = 1
-            ener = dmrg.solve(n_sweeps, forward ^ (twosite_to_onesite % 2), tol, twosite_to_onesite)
+            if self._big_site_layout is not None:
+                dmrg.last_site_1site = False
+                self.adjust_mps(ket, dot=1)
+                dmrg.me.dot, dmrg.me.center = 1, ket.center
+                for ext_me in dmrg.ext_mes:
+                    self.adjust_mps(ext_me.ket, dot=1)
+                    ext_me.dot, ext_me.center = 1, ket.center
+                    if ext_me.ket.center != ket.center:
+                        raise RuntimeError("Projected one-site environment center is inconsistent")
+                next_forward = ket.center == 0
+            else:
+                next_forward = forward ^ (twosite_to_onesite % 2)
+            ener = dmrg.solve(n_sweeps, next_forward, tol, twosite_to_onesite)
             ket.dot = 1
             if self.mpi is not None:
                 self.mpi.barrier()
@@ -4933,6 +5908,11 @@ class DMRGDriver:
             self.mpi.barrier()
         if store_wfn_spectra:
             self._sweep_wfn_spectra = dmrg.sweep_wfn_spectra
+        if self._big_site_layout is not None:
+            self._write_big_site_manifest(ket)
+            for mps in proj_mpss or ():
+                self._write_big_site_manifest(mps)
+            self._archive_big_site_manifests(ket, len(dmrg.energies))
         return ener
 
     def td_dmrg(
@@ -5490,6 +6470,9 @@ class DMRGDriver:
                               a_{k\\beta}  a_{l\\beta} \\rangle
                     \\end{cases}
         """
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            raise NotImplementedError("get_conventional_npdm is not validated for the spinor BigSite basis")
         bw = self.bw
         import numpy as np
 
@@ -5784,6 +6767,9 @@ class DMRGDriver:
                     \\mathrm{dm}[i, j, \\cdots, b, a] = \\langle
                         a_{i}^\\dagger a_{j}^\\dagger \\cdots a_{b} a_{a} \\rangle
         """
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            raise NotImplementedError("get_npdm is not validated for the spinor BigSite basis")
         bw = self.bw
         import numpy as np
 
@@ -6506,7 +7492,10 @@ class DMRGDriver:
             max_bond_dim : None or int
                 If not None, will restrict the maximal bond dimension of the resulting
                 MPS to the given number. Default is None.
+                A lossless MultiMPS center move can increase the shared bond dimension.
         """
+        if self._big_site_layout is not None and isinstance(ket, self.bw.bs.MultiMPS):
+            return self._align_big_site_multi_center(ket, ref, max_bond_dim)
         if self.mpi is not None:
             self.mpi.barrier()
         refc = ref if isinstance(ref, int) else ref.center
@@ -6525,7 +7514,8 @@ class DMRGDriver:
                 while ket.center != refc:
                     ket.move_left(None, self.prule)
             else:
-                ket.canonical_form = "K" + ket.canonical_form[1:]
+                marker = "J" if isinstance(ket, self.bw.bs.MultiMPS) else "K"
+                ket.canonical_form = marker + ket.canonical_form[1:]
                 while (
                     ket.center != ket.n_sites - 1 and ket.center != refc + ket.dot - 1
                 ):
@@ -6536,8 +7526,83 @@ class DMRGDriver:
                 self.mpi.barrier()
             ket.save_data()
             ket.info.save_data(self.scratch + "/%s-mps_info.bin" % ket.info.tag)
+            self._refresh_big_site_manifest(ket)
         if self.mpi is not None:
             self.mpi.barrier()
+
+    def _align_big_site_multi_center(self, ket, ref, max_bond_dim=None):
+        """Move a shared complex center with native zero-Davidson canonicalization."""
+        from math import isfinite
+
+        bw = self.bw
+        refc = ref if isinstance(ref, int) else ref.center
+        if ket.center == refc:
+            return
+        if refc not in (0, ket.n_sites - ket.dot):
+            raise NotImplementedError("BigSite MultiMPS center alignment currently requires an endpoint")
+        dot = ket.dot
+        self.adjust_mps(ket, dot=1)
+        ket.load_wavefunction(ket.center)
+        try:
+            norms = [wfn.norm() for wfn in ket.wfns]
+        finally:
+            ket.unload_wavefunction(ket.center)
+        if any(not isfinite(norm) or norm <= 0 for norm in norms):
+            raise ValueError("MultiMPS center transport requires finite nonzero roots")
+        ket.info.load_mutable()
+        rank = ket.info.get_max_bond_dimension()
+        bond_hint = ket.info.bond_dim
+        if max_bond_dim is None:
+            # Moving the root index can enlarge the common Schmidt space.
+            limit = (1 << self._native_mps_format()["bond_bits"]) - 1
+            bond_dim = min(ket.nroots * max(rank, bond_hint), limit)
+        else:
+            bond_dim = max_bond_dim
+        # Own the identity operators: Hamiltonian-backed identities share caches.
+        impo = bw.bs.IdentityMPO(ket.info.basis, ket.info.basis, ket.info.vacuum,
+                                 bw.bs.OperatorFunctions(bw.brs.CG()), "BSCENTER")
+        me = bw.bs.MovingEnvironment(impo, ket, ket, "MULTI-CENTER")
+        solver = bw.bs.DMRGBigSite(me, bw.b.VectorUBond([bond_dim]), bw.VectorFP([0.0]))
+        solver.last_site_svd = True
+        solver.last_site_1site = False
+        solver.exclude_skipped_energy = False
+        solver.decomp_last_site = False
+        solver.davidson_soft_max_iter = 0
+        solver.cutoff = 0.0
+        solver.trunc_type = bw.b.TruncationTypes.KeepOne
+        solver.iprint = 0
+        restarts = (self.frame.restart_dir, self.frame.restart_dir_per_sweep)
+        try:
+            self.frame.restart_dir = self.frame.restart_dir_per_sweep = ""
+            me.init_environments(False)
+            solver.solve(1, refc != 0, 0.0)
+            if any(weight != 0 for weight in solver.sweep_discarded_weights):
+                if max_bond_dim is None and max(solver.sweep_discarded_weights) > 1e-12:
+                    raise RuntimeError("Lossless MultiMPS center transport discarded weight")
+            # Native sweep decompositions normalize roots; center transport must retain their amplitudes.
+            ket.load_wavefunction(ket.center)
+            try:
+                for wfn, norm in zip(ket.wfns, norms):
+                    current = wfn.norm()
+                    if not isfinite(current) or current <= 0:
+                        raise RuntimeError("Native MultiMPS center transport produced an invalid root norm")
+                    wfn.iscale(norm / current)
+                ket.save_wavefunction(ket.center)
+            finally:
+                ket.unload_wavefunction(ket.center)
+            self.adjust_mps(ket, dot=dot)
+            if ket.center != refc:
+                raise RuntimeError("Native MultiMPS center transport did not reach the requested endpoint")
+            if max_bond_dim is None:
+                ket.info.load_mutable()
+                ket.info.bond_dim = max(bond_hint, ket.info.get_max_bond_dimension())
+            ket.info.save_data(self.scratch + "/%s-mps_info.bin" % ket.info.tag)
+            self._refresh_big_site_manifest(ket)
+        finally:
+            self.frame.restart_dir, self.frame.restart_dir_per_sweep = restarts
+            me.remove_partition_files()
+            solver, me = None, None
+            impo.deallocate()
 
     def adjust_mps(self, ket, dot=None):
         """
@@ -6560,6 +7625,7 @@ class DMRGDriver:
                 Indicating whether the direction of the next sweep should be forward
                 or not.
         """
+        previous_state = (ket.dot, ket.center, ket.canonical_form)
         if dot is None:
             dot = ket.dot
         bw = self.bw
@@ -6640,6 +7706,8 @@ class DMRGDriver:
         ket.save_data()
         if self.mpi is not None:
             self.mpi.barrier()
+        if previous_state != (ket.dot, ket.center, ket.canonical_form):
+            self._refresh_big_site_manifest(ket)
         return ket, forward
 
     def split_mps(self, ket, iroot, tag):
@@ -6659,6 +7727,15 @@ class DMRGDriver:
             iket : MPS
                 The extracted MPS.
         """
+        if self._big_site_layout is not None:
+            self._validate_big_site_mps(ket)
+            self._check_big_site_new_tag(tag)
+        iket = self._split_native_mps(ket, iroot, tag)
+        if self._big_site_layout is not None:
+            self._write_big_site_manifest(iket)
+        return iket
+
+    def _split_native_mps(self, ket, iroot, tag):
         bw = self.bw
         if self.mpi is not None:
             self.mpi.barrier()
@@ -7237,6 +8314,11 @@ class DMRGDriver:
             ex : float|complex
                 The expectation value.
         """
+        if self._big_site_layout is not None:
+            self._validate_big_site_mps(bra)
+            self._validate_big_site_mps(ket)
+            if mpo.hamil != self._big_site_hamil:
+                raise ValueError("Expectation MPO must use this driver's BigSite Hamiltonian")
         bw = self.bw
         prog = store_bra_spectra or store_ket_spectra
         if not prog and bra.dot == 1 and ket.dot == 1 and bra.center == ket.center:
@@ -7247,6 +8329,12 @@ class DMRGDriver:
                 mket = ket.deep_copy("EXPE-KET@TMP")
             else:
                 mket = mbra
+        if self._big_site_layout is not None:
+            # A forward BigSite endpoint has a one-site center even at dot=2.
+            if mbra.dot == 2:
+                self.adjust_mps(mbra, dot=1)
+            if mket != mbra and mket.dot == 2:
+                self.adjust_mps(mket, dot=1)
         bond_dim = max(mbra.info.bond_dim, mket.info.bond_dim)
         self.align_mps_center(mbra, mket)
         me = bw.bs.MovingEnvironment(mpo, mbra, mket, "EXPT")
@@ -7544,11 +8632,18 @@ class DMRGDriver:
             ket : MPS
                 The copy of MPS.
         """
+        if self._big_site_layout is not None:
+            self._validate_big_site_mps(mps)
+            self._check_big_site_new_tag(tag)
         ket = mps.deep_copy(tag)
         ket.info.save_data(self.scratch + "/%s-mps_info.bin" % ket.info.tag)
+        if hasattr(self, "_rr_mps_spaces") and mps in self._rr_mps_spaces:
+            self._register_rr_mps(ket, self._rr_mps_spaces[mps], self._rr_mps_prefix_hashes[mps])
+        if self._big_site_layout is not None:
+            self._write_big_site_manifest(ket)
         return ket
 
-    def load_mps(self, tag, nroots=1):
+    def load_mps(self, tag, nroots=1, rr_basis=None):
         """
         Load an MPS from disk (from the ``DMRGDriver.scratch`` folder).
 
@@ -7557,6 +8652,8 @@ class DMRGDriver:
                 The tag of the MPS to be loaded.
             nroots : int
                 Number of roots in the MPS. Default is 1.
+            rr_basis : optional native RR space
+                Required for a fixed RR checkpoint; must match its saved basis fingerprint.
 
         Returns:
             mps : MPS
@@ -7565,19 +8662,275 @@ class DMRGDriver:
         import os
 
         bw = self.bw
-        mps_info = bw.brs.MPSInfo(0) if nroots == 1 else bw.brs.MultiMPSInfo(0)
+        manifest = self._read_big_site_manifest(tag, nroots) if self._big_site_layout is not None else None
+        is_rr = manifest is not None and "rr" in manifest
+        if is_rr:
+            if rr_basis is None or self._rr_content_id(rr_basis) != manifest["rr"].get("basis_id"):
+                raise ValueError("RR restart requires the matching rr_basis")
+            if (manifest["dot"] != 1 or manifest["center"] != self.n_sites - 1 or
+                    manifest["canonical_form"] != "L" * (self.n_sites - 1) + "T"):
+                raise ValueError("RR restart must retain its fixed right endpoint")
+            hashes = manifest["rr"].get("prefix_sha256")
+            if not isinstance(hashes, list) or len(hashes) != self.n_sites - 1:
+                raise ValueError("RR checkpoint lacks frozen prefix fingerprints")
+        elif rr_basis is not None:
+            raise ValueError("rr_basis is only valid for an RR checkpoint")
+        mps_info = bw.brs.MultiMPSInfo(0) if is_rr or nroots != 1 else bw.brs.MPSInfo(0)
         if os.path.isfile(self.scratch + "/%s-mps_info.bin" % tag):
             mps_info.load_data(self.scratch + "/%s-mps_info.bin" % tag)
         else:
             mps_info.load_data(self.scratch + "/mps_info.bin")
         assert mps_info.tag == tag
+        mps = self._read_native_mps(mps_info)
+        if manifest is not None:
+            self._validate_big_site_mps(mps)
+            if (mps.dot != manifest["dot"] or mps.center != manifest["center"]
+                or mps.canonical_form != manifest["canonical_form"]
+                or (isinstance(mps, bw.bs.MultiMPS) and list(mps.weights) != manifest["weights"])):
+                raise ValueError("Native BigSite MPS metadata do not match its checkpoint manifest")
+        if is_rr:
+            self._register_rr_mps(mps, rr_basis, manifest["rr"].get("prefix_sha256"))
+            mps.deallocate()
+            return mps
+        self.fix_restarting_mps(mps)
+        if manifest is not None:
+            self._write_big_site_manifest(mps)
+        return mps
+
+    def _read_native_mps(self, mps_info):
+        bw = self.bw
         mps_info.load_mutable()
         mps_info.bond_dim = max(mps_info.bond_dim, mps_info.get_max_bond_dimension())
-        mps = bw.bs.MPS(mps_info) if nroots == 1 else bw.bs.MultiMPS(mps_info)
+        mps = bw.bs.MultiMPS(mps_info) if isinstance(mps_info, bw.brs.MultiMPSInfo) else bw.bs.MPS(mps_info)
         mps.load_data()
         mps.load_mutable()
-        self.fix_restarting_mps(mps)
         return mps
+
+    def _read_cas_mps_bundle(self, checkpoint, n_inactive=None, n_active=None):
+        import hashlib
+        import operator
+        from pathlib import Path
+        import shutil
+        import uuid
+        import numpy as np
+
+        if self.symm_type != SymmetryTypes.SGFCPX or self.pg != "c1":
+            raise ValueError("Native spinor CAS transport requires SGFCPX in C1")
+        if self._big_site_layout is None:
+            if n_inactive is None or n_active is None:
+                raise ValueError("Ordinary CAS transport requires an explicit inactive/active partition")
+            ni, na = operator.index(n_inactive), operator.index(n_active)
+            if not (0 <= ni <= 2 and na >= 1 and ni + na < self.n_sites
+                    and ni <= self.n_elec <= ni + na):
+                raise ValueError("Invalid ordinary spinor CAS partition")
+        else:
+            if n_inactive is not None or n_active is not None:
+                raise ValueError("BigSite CAS transport uses the configured partition")
+            ni, na = self._big_site_layout["n_inactive"], self._big_site_layout["n_active"]
+        required = {"kind", "format", "directory", "tag", "n_sites", "n_elec",
+                    "nroots", "is_multi", "weights", "orbital_order", "tensor_sites",
+                    "center", "dot", "canonical_form", "files"}
+        if not isinstance(checkpoint, dict) or not required <= checkpoint.keys():
+            raise ValueError("checkpoint must be a complete block2 native CAS bundle")
+        if checkpoint["kind"] != "block2-native-cas-v1" or checkpoint["format"] != self._native_mps_format():
+            raise ValueError("CAS bundle binary build, scalar, symmetry or bond width is incompatible")
+        ne = self.n_elec - ni
+        if (checkpoint["n_sites"] != na or checkpoint["n_elec"] != ne
+            or checkpoint["orbital_order"] != list(range(na))):
+            raise ValueError("CAS bundle must match the active spinors/electrons in original order")
+        nr = operator.index(checkpoint["nroots"])
+        multi = checkpoint["is_multi"]
+        weights = np.asarray(checkpoint["weights"], dtype=float)
+        if (not isinstance(multi, bool) or nr < 1 or (not multi and nr != 1)
+            or weights.shape != (nr,) or not np.isfinite(weights).all()
+            or np.any(weights <= 0) or abs(weights.sum() - 1) > 1e-12):
+            raise ValueError("CAS bundle must have a valid native root type and positive normalized weights")
+        tensor_sites = checkpoint["tensor_sites"]
+        if (not isinstance(tensor_sites, list) or len(set(tensor_sites)) != len(tensor_sites)
+            or any(not isinstance(i, int) or not 0 <= i < na for i in tensor_sites)):
+            raise ValueError("Invalid CAS tensor-site inventory")
+        expected = {("info", -1), ("mps", -1)}
+        expected.update((side, i) for side in ("left", "right") for i in range(na + 1))
+        expected.update(("tensor", i) for i in tensor_sites)
+        if multi:
+            expected.update(("wfn", i) for i in range(nr))
+        directory = Path(checkpoint["directory"])
+        if not directory.is_absolute():
+            raise ValueError("CAS bundle directory must be absolute")
+        records = checkpoint["files"]
+        if not isinstance(records, list) or len(records) != len(expected):
+            raise ValueError("Incomplete CAS native file inventory")
+        sources, names = {}, set()
+        for record in records:
+            role = (record.get("role"), record.get("index"))
+            name = record.get("name")
+            if (role not in expected or role in sources or not isinstance(name, str)
+                or not name or Path(name).name != name or name in names):
+                raise ValueError("Invalid or duplicate CAS native file role/name")
+            path = directory / name
+            if not path.is_file() or path.stat().st_size != record.get("bytes") or path.stat().st_size == 0:
+                raise ValueError("CAS bundle file is missing or truncated: %s" % name)
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != record.get("sha256"):
+                raise ValueError("CAS bundle file fingerprint differs: %s" % name)
+            sources[role] = path
+            names.add(name)
+        # Only compatible, complete and byte-verified data reach native loaders.
+        bw = self.bw
+        tag = "_CAS_" + uuid.uuid4().hex
+        info_path = Path(self.scratch) / (tag + "-mps_info.bin")
+        def stage(source, destination):
+            with source.open("rb") as src, destination.open("xb") as dst:
+                shutil.copyfileobj(src, dst, length=1 << 20)
+        stage(sources[("info", -1)], info_path)
+        info = bw.brs.MultiMPSInfo(0) if multi else bw.brs.MPSInfo(0)
+        info.load_data(str(info_path))
+        targets = list(info.targets) if multi else [info.target]
+        if (info.tag != checkpoint["tag"] or info.n_sites != na
+            or targets != [bw.SX(ne, 0)] or info.vacuum != bw.SX(0, 0)
+            or len(info.basis) != na or any(
+                [(bz.quanta[i], bz.n_states[i]) for i in range(bz.n)]
+                != [(bw.SX(0, 0), 1), (bw.SX(1, 0), 1)] for bz in info.basis)):
+            raise ValueError("Native CAS info does not describe the declared spinor basis/target/tag")
+        info.tag = tag
+        template = bw.bs.MultiMPS(info) if multi else bw.bs.MPS(info)
+        for (role, i), source in sources.items():
+            if role == "info":
+                continue
+            if role in ("left", "right"):
+                destination = info.get_filename(role == "left", i)
+            elif role == "wfn":
+                destination = template.get_wfn_filename(i, "")
+            else:
+                destination = template.get_filename(i)
+            stage(source, Path(destination))
+        info.save_data(str(info_path))
+        source = self._read_native_mps(info)
+        if (source.n_sites != na or source.dot != checkpoint["dot"]
+            or source.center != checkpoint["center"] or source.canonical_form != checkpoint["canonical_form"]
+            or [i for i, t in enumerate(source.tensors) if t is not None] != tensor_sites
+            or (multi and (source.nroots != nr or list(source.weights) != list(checkpoint["weights"])))):
+            raise ValueError("Native CAS MPS metadata do not match the verified bundle")
+        self.fix_restarting_mps(source)
+        return source
+
+    def _embed_cas_unfused(self, source, tag, bond_dim, n_inactive=None):
+        import operator
+        import numpy as np
+
+        bw = self.bw
+        ordinary = self._big_site_layout is None
+        ni = operator.index(n_inactive) if ordinary else self._big_site_layout["n_inactive"]
+        if ordinary and (self.symm_type != SymmetryTypes.SGFCPX or self.pg != "c1"
+                         or not 0 <= ni <= 2 or ni + source.n_sites >= self.n_sites
+                         or source.info.target != bw.SX(self.n_elec - ni, 0)
+                         or isinstance(source, bw.bs.MultiMPS)):
+            raise ValueError("Ordinary CAS embedding requires a matching single spinor root and CISD partition")
+        source.info.load_mutable()
+        if bond_dim < source.info.get_max_bond_dimension():
+            raise ValueError("Embedding bond_dim is smaller than the source's actual rank")
+        unfused = bw.bs.UnfusedMPS(source)
+        multi = unfused.is_multi
+        if ordinary:
+            info = bw.brs.MRCIMPSInfo(self.n_sites, ni, self.n_sites - ni - source.n_sites, 2,
+                                     self.vacuum, self.target, self._get_mps_basis())
+        else:
+            info = (bw.brs.MultiMPSInfo(self.n_sites, self.vacuum, bw.VectorSX([self.target]), self._get_mps_basis())
+                    if multi else bw.brs.MPSInfo(self.n_sites, self.vacuum, self.target, self._get_mps_basis()))
+        info.tag = tag
+        info.set_bond_dimension_full_fci(self.left_vacuum, self.vacuum)
+        for i in range(ni):
+            info.left_dims[i] = bw.brs.StateInfo(bw.SX(i, 0))
+            info.right_dims[i] = bw.brs.StateInfo(bw.SX(self.n_elec - i, 0))
+        for j in range(source.n_sites + 1):
+            left = source.info.left_dims[j].deep_copy()
+            for iq in range(left.n):
+                left.quanta[iq] = bw.SX(left.quanta[iq].n + ni, 0)
+            info.left_dims[ni + j] = left
+            info.right_dims[ni + j] = source.info.right_dims[j].deep_copy()
+        for i in range(ni + source.n_sites, self.n_sites + 1):
+            info.left_dims[i] = bw.brs.StateInfo(self.target)
+            info.right_dims[i] = bw.brs.StateInfo(self.vacuum)
+        info.bond_dim = bond_dim
+        info.save_mutable()
+        info.save_data(self.scratch + "/%s-mps_info.bin" % tag)
+        def shifted(tensor):
+            if tensor is None:
+                return None
+            return bw.bs.SparseTensor(bw.bs.VectorVectorPSSTensor([
+                bw.bs.VectorPSSTensor([((bw.SX(ql.n + ni, 0), bw.SX(qr.n + ni, 0)), block)
+                                       for (ql, qr), block in group])
+                for group in tensor.data]))
+        def product(site, occupation, left_charge):
+            data = bw.bs.VectorVectorPSSTensor([
+                bw.bs.VectorPSSTensor() for _ in range(info.basis[site].n)])
+            block = bw.bx.Tensor(bw.b.VectorMKLInt([1, 1, 1]))
+            np.asarray(block)[:] = 1
+            group = info.basis[site].find_state(bw.SX(occupation, 0))
+            data[group].append(((bw.SX(left_charge, 0), bw.SX(left_charge + occupation, 0)), block))
+            return bw.bs.SparseTensor(data)
+        tensors = [product(i, 1, i) for i in range(ni)]
+        tensors.extend(shifted(tensor) for tensor in unfused.tensors)
+        tensors.extend(product(i, 0, self.n_elec) for i in range(ni + source.n_sites, self.n_sites))
+        destination = bw.bs.UnfusedMPS()
+        destination.info, destination.n_sites = info, self.n_sites
+        destination.center, destination.dot = ni, 1
+        destination.is_multi = multi
+        destination.canonical_form = "L" * ni + ("J" if multi else "K") + "R" * (self.n_sites - ni - 1)
+        destination.tensors = bw.bs.VectorSpTensor(tensors)
+        if multi:
+            destination.nroots, destination.weights = unfused.nroots, unfused.weights
+            destination.wfns = bw.bs.VectorVectorSparseTensor([
+                bw.bs.VectorSpTensor([shifted(tensor) for tensor in root]) for root in unfused.wfns])
+        return destination.finalize(self.prule)
+
+    def embed_cas_mps(self, checkpoint, root=None, tag="CAS", bond_dim=500, dot=2):
+        """Embed a compatible native CAS bundle without truncating its states.
+
+        ``root=None`` retains the original MultiMPS, including weights and its
+        shared basis. An integer selects one plain MPS through native splitting.
+        The bundle is a ``block2-native-cas-v1`` dictionary containing ``format``
+        (binary SHA, SGFCPX, complex128, byte order, bond bits), an absolute
+        ``directory``, ``tag/n_sites/n_elec/nroots/is_multi/weights``, original
+        ``orbital_order``, ``center/dot/canonical_form/tensor_sites``, and a
+        complete ``files`` list of ``role/index/name/bytes/sha256`` records.
+        File roles are info, mps, tensor, left, right and wfn. Input files are
+        verified before native loading, then staged under a private scratch tag.
+        """
+        import operator
+
+        self._require_big_site_ready()
+        self._check_big_site_new_tag(tag)
+        bond_dim, dot = operator.index(bond_dim), operator.index(dot)
+        if bond_dim < 1 or dot not in (1, 2):
+            raise ValueError("Embedding requires positive bond_dim and dot=1/2")
+        if root is not None:
+            root = operator.index(root)
+            if not isinstance(checkpoint, dict) or not 0 <= root < checkpoint.get("nroots", 0):
+                raise ValueError("CAS root index is out of range")
+        source, selected = None, None
+        try:
+            source = self._read_cas_mps_bundle(checkpoint)
+            selected = source
+            if root is not None and isinstance(source, self.bw.bs.MultiMPS):
+                selected = self._split_native_mps(source, root, source.info.tag + "_ROOT")
+            self.adjust_mps(selected, dot=1)
+            self.align_mps_center(selected, 0)
+            self.adjust_mps(selected, dot=1)
+            embedded = self._embed_cas_unfused(selected, tag, bond_dim)
+            self.align_mps_center(embedded, 0)
+            self.adjust_mps(embedded, dot=dot)
+            self._write_big_site_manifest(embedded)
+            return embedded
+        finally:
+            for mps in ([selected] if selected is not None and selected is not source else []) + ([source] if source is not None else []):
+                mps.load_mutable()
+                mps.deallocate()
+                mps.info.deallocate_mutable()
+                mps.info.deallocate()
 
     def mps_change_singlet_embedding(self, mps, tag, forward, left_vacuum=None):
         """
@@ -7929,6 +9282,17 @@ class DMRGDriver:
         """
         import numpy as np
         bw = self.bw
+        basis = self._get_mps_basis()
+        if self._big_site_layout is not None:
+            self._check_big_site_new_tag(tag)
+            if casci_ncore or casci_nvirt or casci_mask is not None or mrci_order or occs is not None:
+                raise ValueError("BigSite uses its native restricted basis; CASCI/occupancy hints are unsupported")
+            if target is not None and target != self.target:
+                raise ValueError("BigSite requires the configured electron-number target")
+            if left_vacuum is not None and left_vacuum != self.left_vacuum:
+                raise ValueError("BigSite requires the configured ordinary vacuum")
+            if center != 0 or dot not in (1, 2) or nroots < 1:
+                raise ValueError("BigSite random MPS requires center=0, dot=1/2 and nroots >= 1")
         if target is None:
             target = self.target
         if left_vacuum is None:
@@ -7943,13 +9307,13 @@ class DMRGDriver:
                     self.n_sites,
                     self.vacuum,
                     target,
-                    self.ghamil.basis,
+                    basis,
                     bw.b.VectorActTypes([getattr(bw.b.ActiveTypes,
                         {'C': 'Frozen', 'A': 'Active', 'V': 'Empty'}[x]) for x in casci_mask]),
                 )
             elif casci_ncore == 0 and casci_nvirt == 0:
                 mps_info = bw.brs.MPSInfo(
-                    self.n_sites, self.vacuum, target, self.ghamil.basis
+                    self.n_sites, self.vacuum, target, basis
                 )
             elif mrci_order == 0:
                 casci_ncas = self.n_sites - casci_ncore - casci_nvirt
@@ -7957,7 +9321,7 @@ class DMRGDriver:
                     self.n_sites,
                     self.vacuum,
                     target,
-                    self.ghamil.basis,
+                    basis,
                     casci_ncore,
                     casci_ncas,
                     casci_nvirt,
@@ -7970,13 +9334,13 @@ class DMRGDriver:
                     mrci_order,
                     self.vacuum,
                     target,
-                    self.ghamil.basis,
+                    basis,
                 )
             mps = bw.bs.MPS(self.n_sites, center, dot if orig_dot else 1)
         else:
             targets = bw.VectorSX([target]) if isinstance(target, bw.SXT) else target
             mps_info = bw.brs.MultiMPSInfo(
-                self.n_sites, self.vacuum, targets, self.ghamil.basis
+                self.n_sites, self.vacuum, targets, basis
             )
             mps = bw.bs.MultiMPS(self.n_sites, center, dot if orig_dot else 1, nroots)
         mps_info.tag = tag
@@ -8001,9 +9365,14 @@ class DMRGDriver:
         mps.save_mutable()
         mps_info.save_mutable()
         mps.save_data()
-        mps_info.save_data(self.scratch + "/%s-mps_info.bin" % tag)
+        if self._big_site_layout is not None:
+            self._big_site_root_action(lambda: mps_info.save_data(self.scratch + "/%s-mps_info.bin" % tag))
+        else:
+            mps_info.save_data(self.scratch + "/%s-mps_info.bin" % tag)
         if dot != 1 and not orig_dot:
             mps = self.adjust_mps(mps, dot=dot)[0]
+        if self._big_site_layout is not None:
+            self._write_big_site_manifest(mps)
         return mps
 
     def get_ancilla_mps(
@@ -8036,6 +9405,9 @@ class DMRGDriver:
             mps : MPS
                 The output MPS.
         """
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            raise NotImplementedError("get_ancilla_mps is not validated for the spinor BigSite basis")
         bw = self.bw
         if target is None:
             target = bw.SX(self.n_sites * 2, 0, 0)
@@ -8122,6 +9494,9 @@ class DMRGDriver:
             mps : MPS
                 The output MPS.
         """
+        if self._big_site_layout is not None:
+            self._require_big_site_ready()
+            raise NotImplementedError("get_mps_from_csf_coefficients is not validated for the spinor BigSite basis")
         bw = self.bw
         assert self.reorder_idx is None
 

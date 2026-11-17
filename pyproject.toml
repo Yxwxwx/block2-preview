@@ -34,3 +34,21 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/block-hczhai/block2-preview"
+
+[dependency-groups]
+dev = [
+    "pybind11==2.13.6",
+    "setuptools<81",
+    "mpi4py>=4.1",
+    "pytest",
+]
+
+[tool.uv]
+# CMake is run by Slurm; uv must never invoke setup.py on the login node.
+package = false
+cache-dir = ".uv-cache"
+# These libraries come from cluster modules, keeping one GNU OpenMP runtime.
+exclude-dependencies = ["mkl", "mkl-include", "intel-openmp"]
+
+[tool.uv.dependency-groups]
+dev = { requires-python = ">=3.11" }

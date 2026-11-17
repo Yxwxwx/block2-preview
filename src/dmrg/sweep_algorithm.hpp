@@ -35,6 +35,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -1284,6 +1285,27 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             mpss.insert(mpss.begin(), context_mket);
         }
         bool fuse_left = i <= me->fuse_center;
+        const bool skip_decomp =
+            !decomp_last_site &&
+            ((forward && i == sweep_end_site - 1 && !fuse_left) ||
+             (!forward && i == sweep_start_site && fuse_left));
+        if (skip_decomp || decomp_type == DecompositionTypes::SVD) {
+            auto info = dynamic_pointer_cast<MultiMPSInfo<S>>(mket->info);
+            if (!is_complex<FLS>::value || !is_same<FL, FLS>::value ||
+                mbra != mket || info == nullptr || info->targets.size() != 1 ||
+                context_ket != nullptr || metric_me != nullptr ||
+                cpx_me != nullptr || !ext_mpss.empty())
+                throw runtime_error("MultiMPS endpoint SVD requires complex "
+                                    "bra=ket, one target and no mixed context, "
+                                    "metric or projectors");
+        }
+        if (!skip_decomp && decomp_type != DecompositionTypes::DensityMatrix &&
+            decomp_type != DecompositionTypes::SVD)
+            throw runtime_error("Unsupported MultiMPS decomposition");
+        if (!skip_decomp && decomp_type == DecompositionTypes::SVD &&
+            noise != 0 && !(noise_type & NoiseTypes::Perturbative))
+            throw runtime_error("MultiMPS endpoint SVD requires perturbative "
+                                "noise or zero noise");
         for (auto &mps : mpss) {
             if (mps->canonical_form[i] == 'M') {
                 if (i == 0)
@@ -1370,8 +1392,8 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             me->para_rule->comm->barrier();
         if (pket != nullptr)
             sweep_max_pket_size = max(sweep_max_pket_size, pket->total_memory);
-        if (build_pdm || me->para_rule == nullptr || me->para_rule->is_root()) {
-            assert(decomp_type == DecompositionTypes::DensityMatrix);
+        if ((build_pdm || me->para_rule == nullptr || me->para_rule->is_root()) &&
+            !skip_decomp) {
             // change to fused form for splitting
             if (fuse_left != forward) {
                 vector<shared_ptr<SparseMatrixGroup<S, FLS>>> prev_wfns;
@@ -1462,7 +1484,8 @@ template <typename S, typename FL, typename FLS> struct DMRG {
         for (auto &mps : ext_mpss) {
             if (mps->info->bond_dim < bond_dim)
                 mps->info->bond_dim = bond_dim;
-            if ((me->para_rule == nullptr || me->para_rule->is_root())) {
+            if ((me->para_rule == nullptr || me->para_rule->is_root()) &&
+                !skip_decomp) {
                 if (fuse_left != forward) {
                     // change to fused form for splitting
                     shared_ptr<SparseMatrix<S, FLS>> prev_wfn = mps->tensors[i];
@@ -1482,13 +1505,14 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             mps->unload_tensor(i);
             if (me->para_rule != nullptr)
                 me->para_rule->comm->barrier();
-            mps->canonical_form[i] = forward ? 'K' : 'S';
-            if (forward && i != sweep_end_site - 1)
+            mps->canonical_form[i] = skip_decomp ? (forward ? 'S' : 'K')
+                                                : (forward ? 'K' : 'S');
+            if (!skip_decomp && forward && i != sweep_end_site - 1)
                 mps->move_right(me->mpo->tf->opf->cg, me->para_rule);
-            else if (!forward && i != sweep_start_site)
+            else if (!skip_decomp && !forward && i != sweep_start_site)
                 mps->move_left(me->mpo->tf->opf->cg, me->para_rule);
         }
-        if (build_pdm) {
+        if (build_pdm && !skip_decomp) {
             _t.get_time();
             assert(decomp_type == DecompositionTypes::DensityMatrix);
             pdm =
@@ -1501,7 +1525,8 @@ template <typename S, typename FL, typename FLS> struct DMRG {
                 me->para_rule->comm->reduce_sum(pdm, me->para_rule->comm->root);
             tdm += _t.get_time();
         }
-        if (me->para_rule == nullptr || me->para_rule->is_root()) {
+        if ((me->para_rule == nullptr || me->para_rule->is_root()) &&
+            !skip_decomp) {
             // splitting of wavefunction
             vector<shared_ptr<SparseMatrixGroup<S, FLS>>> old_kets = mket->wfns,
                                                           new_kets, old_bras,
@@ -1514,38 +1539,49 @@ template <typename S, typename FL, typename FLS> struct DMRG {
                 old_context_kets = context_mket->wfns;
             shared_ptr<SparseMatrix<S, FLS>> dm, dm_b, rot_k, rot_b,
                 context_rot_k;
-            _t.get_time();
-            const FPS factor = mbra != mket ? (FPS)0.5 : (FPS)1.0;
-            dm =
-                MovingEnvironment<S, FL, FLS>::density_matrix_with_multi_target(
-                    xmket->info->vacuum, xmket->wfns, xmket->weights, forward,
-                    build_pdm ? 0.0 : noise, noise_type, factor, xpket);
-            if (mbra != mket)
-                MovingEnvironment<S, FL, FLS>::density_matrix_add_wfn_groups(
-                    dm, mbra->wfns, mbra->weights, forward, 0.5);
-            if (build_pdm)
-                GMatrixFunctions<FLS>::iadd(
-                    GMatrix<FLS>(dm->data, (MKL_INT)dm->total_memory, 1),
-                    GMatrix<FLS>(pdm->data, (MKL_INT)pdm->total_memory, 1),
-                    1.0);
-            tdm += _t.get_time();
-            if (mbra != mket)
-                dm_b = dm->deep_copy(make_shared<VectorAllocator<FPS>>());
-            error = MovingEnvironment<S, FL, FLS>::multi_split_density_matrix(
-                dm, xmket->wfns, (int)bond_dim, forward, cpx_me == nullptr,
-                new_kets, rot_k, cutoff, store_wfn_spectra, wfn_spectra,
-                trunc_type);
-            // TODO: this may have some problem if small numerical
-            // instability happens when truncating same dm twice
-            // rot_k and rot_b should be the same
-            if (mbra != mket) {
-                error +=
-                    MovingEnvironment<S, FL, FLS>::multi_split_density_matrix(
-                        dm_b, mbra->wfns, (int)bond_dim, forward,
-                        cpx_me == nullptr, new_bras, rot_b, cutoff, false,
-                        wfn_spectra, trunc_type);
-                error *= (FPS)0.5;
-                dm_b->deallocate();
+            if (decomp_type == DecompositionTypes::DensityMatrix) {
+                _t.get_time();
+                const FPS factor = mbra != mket ? (FPS)0.5 : (FPS)1.0;
+                dm =
+                    MovingEnvironment<S, FL, FLS>::density_matrix_with_multi_target(
+                        xmket->info->vacuum, xmket->wfns, xmket->weights, forward,
+                        build_pdm ? 0.0 : noise, noise_type, factor, xpket);
+                if (mbra != mket)
+                    MovingEnvironment<S, FL, FLS>::density_matrix_add_wfn_groups(
+                        dm, mbra->wfns, mbra->weights, forward, 0.5);
+                if (build_pdm)
+                    GMatrixFunctions<FLS>::iadd(
+                        GMatrix<FLS>(dm->data, (MKL_INT)dm->total_memory, 1),
+                        GMatrix<FLS>(pdm->data, (MKL_INT)pdm->total_memory, 1),
+                        1.0);
+                tdm += _t.get_time();
+                if (mbra != mket)
+                    dm_b = dm->deep_copy(make_shared<VectorAllocator<FPS>>());
+                error = MovingEnvironment<S, FL, FLS>::multi_split_density_matrix(
+                    dm, xmket->wfns, (int)bond_dim, forward, cpx_me == nullptr,
+                    new_kets, rot_k, cutoff, store_wfn_spectra, wfn_spectra,
+                    trunc_type);
+                // TODO: this may have some problem if small numerical
+                // instability happens when truncating same dm twice
+                // rot_k and rot_b should be the same
+                if (mbra != mket) {
+                    error +=
+                        MovingEnvironment<S, FL, FLS>::multi_split_density_matrix(
+                            dm_b, mbra->wfns, (int)bond_dim, forward,
+                            cpx_me == nullptr, new_bras, rot_b, cutoff, false,
+                            wfn_spectra, trunc_type);
+                    error *= (FPS)0.5;
+                    dm_b->deallocate();
+                }
+            } else {
+                if (noise != 0)
+                    MovingEnvironment<S, FL, FLS>::scale_perturbative_noise(
+                        noise, noise_type, xpket);
+                _t.get_time();
+                error = MovingEnvironment<S, FL, FLS>::multi_split_wavefunction_svd(
+                    xmket->info->vacuum, xmket->wfns, xmket->weights,
+                    (int)bond_dim, forward, true, new_kets, rot_k, cutoff,
+                    store_wfn_spectra, wfn_spectra, trunc_type, xpket);
             }
             if (cpx_me != nullptr) {
                 for (size_t k = 0; k < new_kets.size(); k += 2) {
@@ -1744,8 +1780,10 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             }
             if (context_ket != nullptr)
                 mmps = context_mmps;
-            dm->info->deallocate();
-            dm->deallocate();
+            if (dm != nullptr) {
+                dm->info->deallocate();
+                dm->deallocate();
+            }
             if (pdm != nullptr) {
                 pdm->info->deallocate();
                 pdm->deallocate();
@@ -1782,8 +1820,13 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             if (context_ket != nullptr)
                 mpss.push_back(context_mket);
             for (auto &mps : mpss) {
+                if (skip_decomp &&
+                    (me->para_rule == nullptr || me->para_rule->is_root()))
+                    mps->save_tensor(i);
                 mps->unload_tensor(i);
-                if (forward) {
+                if (skip_decomp)
+                    mps->canonical_form[i] = forward ? 'T' : 'J';
+                else if (forward) {
                     if (i != sweep_end_site - 1) {
                         mps->tensors[i] = make_shared<SparseMatrix<S, FLS>>();
                         mps->tensors[i + 1] = nullptr;
@@ -1801,6 +1844,9 @@ template <typename S, typename FL, typename FLS> struct DMRG {
                         mps->canonical_form[i] = 'T';
                 }
             }
+            if (skip_decomp &&
+                (me->para_rule == nullptr || me->para_rule->is_root()))
+                mket->save_data();
         }
         if (pket != nullptr) {
             pket->deallocate();
@@ -1913,21 +1959,30 @@ template <typename S, typename FL, typename FLS> struct DMRG {
         callback_()->compute("DMRG::sweep::iter.eff_ham", iprint);
         current_multi_eff_ham = nullptr;
         teff += _t.get_time();
-        if (x_eff != nullptr)
-            pdi = EffectiveFunctions<S, FL>::eigs_mixed(
-                h_eff, x_eff, iprint >= 3, davidson_conv_thrd,
-                davidson_rel_conv_thrd, davidson_max_iter,
-                davidson_soft_max_iter, davidson_def_min_size,
-                davidson_def_max_size, davidson_type,
-                davidson_shift - xreal<FL>((FL)me->mpo->const_e),
-                me->para_rule);
-        else
-            pdi = h_eff->eigs(m_eff, iprint >= 3, davidson_conv_thrd,
-                              davidson_rel_conv_thrd, davidson_max_iter,
-                              davidson_soft_max_iter, davidson_def_min_size,
-                              davidson_def_max_size, davidson_type,
-                              davidson_shift - xreal<FL>((FL)me->mpo->const_e),
-                              me->para_rule, ortho_bra, projection_weights);
+        if (davidson_soft_max_iter != 0) {
+            if (x_eff != nullptr)
+                pdi = EffectiveFunctions<S, FL>::eigs_mixed(
+                    h_eff, x_eff, iprint >= 3, davidson_conv_thrd,
+                    davidson_rel_conv_thrd, davidson_max_iter,
+                    davidson_soft_max_iter, davidson_def_min_size,
+                    davidson_def_max_size, davidson_type,
+                    davidson_shift - xreal<FL>((FL)me->mpo->const_e),
+                    me->para_rule);
+            else
+                pdi = h_eff->eigs(m_eff, iprint >= 3, davidson_conv_thrd,
+                                  davidson_rel_conv_thrd, davidson_max_iter,
+                                  davidson_soft_max_iter, davidson_def_min_size,
+                                  davidson_def_max_size, davidson_type,
+                                  davidson_shift - xreal<FL>((FL)me->mpo->const_e),
+                                  me->para_rule, ortho_bra, projection_weights);
+        } else {
+            // Noise-only updates must preserve roots and return no Ritz energies.
+            const size_t nroots = x_eff != nullptr ? x_eff->ket.size()
+                                                   : mket->nroots;
+            pdi = make_tuple(vector<FPLS>(nroots,
+                                         numeric_limits<FPLS>::infinity()),
+                             0, size_t(0), 0.0);
+        }
         for (int i = 0; i < mket->nroots; i++) {
             mps_quanta[i] = h_eff->ket[i]->delta_quanta();
             mps_quanta[i].erase(
@@ -1941,6 +1996,8 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             for (int i = 0; i < mket->nroots / 2; i++)
                 mps_quanta[i] = SparseMatrixGroup<S, FLS>::merge_delta_quanta(
                     mps_quanta[i + i], mps_quanta[i + i + 1]);
+        if (davidson_soft_max_iter == 0)
+            mps_quanta.assign(get<0>(pdi).size(), vector<pair<S, FPS>>());
         teig += _t.get_time();
         current_multi_eff_ham = h_eff;
         callback_()->compute("DMRG::sweep::iter.eff_ham.end", iprint);
@@ -2446,21 +2503,30 @@ template <typename S, typename FL, typename FLS> struct DMRG {
         callback_()->compute("DMRG::sweep::iter.eff_ham", iprint);
         current_multi_eff_ham = nullptr;
         teff += _t.get_time();
-        if (x_eff != nullptr)
-            pdi = EffectiveFunctions<S, FL>::eigs_mixed(
-                h_eff, x_eff, iprint >= 3, davidson_conv_thrd,
-                davidson_rel_conv_thrd, davidson_max_iter,
-                davidson_soft_max_iter, davidson_def_min_size,
-                davidson_def_max_size, davidson_type,
-                davidson_shift - xreal<FL>((FL)me->mpo->const_e),
-                me->para_rule);
-        else
-            pdi = h_eff->eigs(m_eff, iprint >= 3, davidson_conv_thrd,
-                              davidson_rel_conv_thrd, davidson_max_iter,
-                              davidson_soft_max_iter, davidson_def_min_size,
-                              davidson_def_max_size, davidson_type,
-                              davidson_shift - xreal<FL>((FL)me->mpo->const_e),
-                              me->para_rule, ortho_bra, projection_weights);
+        if (davidson_soft_max_iter != 0) {
+            if (x_eff != nullptr)
+                pdi = EffectiveFunctions<S, FL>::eigs_mixed(
+                    h_eff, x_eff, iprint >= 3, davidson_conv_thrd,
+                    davidson_rel_conv_thrd, davidson_max_iter,
+                    davidson_soft_max_iter, davidson_def_min_size,
+                    davidson_def_max_size, davidson_type,
+                    davidson_shift - xreal<FL>((FL)me->mpo->const_e),
+                    me->para_rule);
+            else
+                pdi = h_eff->eigs(m_eff, iprint >= 3, davidson_conv_thrd,
+                                  davidson_rel_conv_thrd, davidson_max_iter,
+                                  davidson_soft_max_iter, davidson_def_min_size,
+                                  davidson_def_max_size, davidson_type,
+                                  davidson_shift - xreal<FL>((FL)me->mpo->const_e),
+                                  me->para_rule, ortho_bra, projection_weights);
+        } else {
+            // Noise-only updates must preserve roots and return no Ritz energies.
+            const size_t nroots = x_eff != nullptr ? x_eff->ket.size()
+                                                   : mket->nroots;
+            pdi = make_tuple(vector<FPLS>(nroots,
+                                         numeric_limits<FPLS>::infinity()),
+                             0, size_t(0), 0.0);
+        }
         for (int i = 0; i < mket->nroots; i++) {
             mps_quanta[i] = h_eff->ket[i]->delta_quanta();
             mps_quanta[i].erase(
@@ -2474,6 +2540,8 @@ template <typename S, typename FL, typename FLS> struct DMRG {
             for (int i = 0; i < mket->nroots / 2; i++)
                 mps_quanta[i] = SparseMatrixGroup<S, FLS>::merge_delta_quanta(
                     mps_quanta[i + i], mps_quanta[i + i + 1]);
+        if (davidson_soft_max_iter == 0)
+            mps_quanta.assign(get<0>(pdi).size(), vector<pair<S, FPS>>());
         teig += _t.get_time();
         current_multi_eff_ham = h_eff;
         callback_()->compute("DMRG::sweep::iter.eff_ham.end", iprint);

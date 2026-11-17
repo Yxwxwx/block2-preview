@@ -42,6 +42,7 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
     using typename DMRG<S, FL, FLS>::Iteration;
     bool last_site_svd = false;
     bool last_site_1site = false; // ATTENTION: only use in two site algorithm
+    bool exclude_skipped_energy = false;
     DMRGBigSite(const shared_ptr<MovingEnvironment<S, FL, FLS>> &me,
                 const vector<ubond_t> &bond_dims, const vector<FPS> &noises)
         : DMRG<S, FL, FLS>(me, bond_dims, noises) {}
@@ -51,6 +52,18 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
             davidson_soft_max_iter; // Save it as it may be changed here
         const NoiseTypes nt = noise_type;
         const DecompositionTypes dt = decomp_type;
+        const bool multi = me->ket->get_type() & MPSTypes::MultiWfn;
+        const size_t nroots = multi
+            ? dynamic_pointer_cast<MultiMPS<S, FLS>>(me->ket)->nroots : 1;
+        if (exclude_skipped_energy && me->n_sites < 3)
+            throw runtime_error("DMRGBigSite requires at least three sites");
+        if (exclude_skipped_energy &&
+            (this->sweep_start_site != 0 || this->sweep_end_site != me->n_sites))
+            throw runtime_error("DMRGBigSite requires complete sweeps; "
+                                "partial sweeps are not validated");
+        if (exclude_skipped_energy && dsmi == 0)
+            throw runtime_error("DMRGBigSite requires genuine optimizations; "
+                                "a zero soft limit is reserved for internal skips");
         if (last_site_1site && (i == 0 || i == me->n_sites - 1) && me->dot == 1)
             throw std::runtime_error(
                 "DMRGBigSite: last_site_1site should only be "
@@ -60,11 +73,11 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
         const auto last_site_1_and_backward =
             last_site_1site && !forward && i == me->n_sites - 2;
         if (last_site_1_and_forward) {
-            assert(me->dot = 2);
+            assert(me->dot == 2);
             me->dot = 1;
             for (auto &xme : ext_mes)
                 xme->dot = 1;
-            me->ket->canonical_form[i] = 'K';
+            me->ket->canonical_form[i] = multi ? 'J' : 'K';
             davidson_soft_max_iter = 0;
             // skip this site (only do canonicalization)
             DMRG<S, FL, FLS>::blocking(i, forward, bond_dim, 0,
@@ -99,10 +112,23 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
         Iteration r = DMRG<S, FL, FLS>::blocking(i, forward, bond_dim, noise,
                                                  davidson_conv_thrd);
         if (last_site_svd && me->dot == 1 && !forward && i == me->n_sites - 1) {
-            r.energies[0] = 0;
+            r.energies.assign(nroots, exclude_skipped_energy
+                ? numeric_limits<FPLS>::infinity() : FPLS(0));
+            r.quanta.assign(nroots, vector<pair<S, FPS>>());
+            if (exclude_skipped_energy && iprint >= 2)
+                cout << " SKIPPED (no eigensolve; quanta not_evaluated) ";
             davidson_soft_max_iter = dsmi;
             noise_type = nt;
             decomp_type = dt;
+        } else if (!exclude_skipped_energy && dsmi == 0 && noise == 0 &&
+                   r.energies.empty()) {
+            r.energies.assign(nroots, FPLS(0));
+        } else if (exclude_skipped_energy) {
+            if (r.energies.size() != nroots ||
+                any_of(r.energies.begin(), r.energies.end(),
+                       [](FPLS x) { return !isfinite(x); }))
+                throw runtime_error("DMRGBigSite optimization returned invalid "
+                                    "root energies");
         }
         if (last_site_1site && forward && i == me->n_sites - 1) {
             me->dot = 2;
@@ -112,7 +138,7 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
                 xme->center = me->n_sites - 2;
             }
         } else if (last_site_1site && !forward && i == me->n_sites - 1) {
-            assert(me->dot = 1);
+            assert(me->dot == 1);
             davidson_soft_max_iter = 0;
             // skip this site (only do canonicalization)
             DMRG<S, FL, FLS>::blocking(i - 1, forward, bond_dim, 0,
@@ -126,7 +152,7 @@ struct DMRGBigSite : DMRG<S, FL, FLS> {
                 xme->envs[i - 1]->right = nullptr;
                 xme->dot = 2;
             }
-            me->ket->canonical_form[i - 2] = 'C';
+            me->ket->canonical_form[i - 2] = multi ? 'M' : 'C';
         }
         return r;
     }

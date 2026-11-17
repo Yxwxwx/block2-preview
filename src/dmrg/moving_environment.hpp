@@ -4342,6 +4342,119 @@ template <typename S, typename FL, typename FLS> struct MovingEnvironment {
         assert(iss == ss.size());
         return error;
     }
+    // Choose one weighted SVD basis, then project the unweighted roots.
+    static FPS multi_split_wavefunction_svd(
+        S opdq, const vector<shared_ptr<SparseMatrixGroup<S, FLS>>> &wfns,
+        const vector<FPS> &weights, int k, bool trace_right, bool normalize,
+        vector<shared_ptr<SparseMatrixGroup<S, FLS>>> &new_wfns,
+        shared_ptr<SparseMatrix<S, FLS>> &rot_mat, FPS cutoff,
+        bool store_wfn_spectra, vector<FPS> &wfn_spectra,
+        TruncationTypes trunc_type = TruncationTypes::Physical,
+        const shared_ptr<SparseMatrixGroup<S, FLS>> &pket = nullptr) {
+        if (wfns.empty() || weights.size() != wfns.size() ||
+            wfns[0] == nullptr || wfns[0]->n == 0)
+            throw invalid_argument("multi SVD requires roots and weights");
+        vector<shared_ptr<SparseMatrix<S, FLS>>> xmats;
+        vector<FPS> scales;
+        FPS total_weight = 0;
+        for (size_t ir = 0; ir < wfns.size(); ir++) {
+            if (!isfinite(weights[ir]) || weights[ir] < 0 ||
+                wfns[ir] == nullptr || wfns[ir]->infos != wfns[0]->infos)
+                throw invalid_argument("multi SVD requires shared infos and "
+                                       "finite nonnegative weights");
+            total_weight += weights[ir];
+            for (int it = 0; it < wfns[ir]->n; it++) {
+                xmats.push_back((*wfns[ir])[it]);
+                scales.push_back(sqrt(weights[ir]));
+            }
+        }
+        if (!isfinite(total_weight) || total_weight == 0)
+            throw invalid_argument("multi SVD requires positive total weight");
+        shared_ptr<SparseMatrixGroup<S, FLS>> group = pket;
+        if (group == nullptr) {
+            group = make_shared<SparseMatrixGroup<S, FLS>>();
+            group->allocate(vector<shared_ptr<SparseMatrixInfo<S>>>());
+        }
+        vector<S> qs;
+        vector<shared_ptr<GTensor<FLS>>> l, r;
+        vector<shared_ptr<GTensor<FPS>>> s;
+        vector<vector<shared_ptr<GTensor<FLS>>>> unused;
+        if (trace_right)
+            group->right_svd(qs, l, s, unused, xmats, scales);
+        else
+            group->left_svd(qs, unused, s, r, xmats, scales);
+        unused.clear();
+        vector<pair<int, int>> ss;
+        FPS error = truncate_singular_values(
+            qs, s, ss, k, cutoff, store_wfn_spectra, wfn_spectra, trunc_type);
+        vector<int> ilr;
+        vector<ubond_t> im;
+        for (size_t i = 0; i < ss.size(); i++)
+            if (ilr.empty() || ss[i].first != ilr.back())
+                ilr.push_back(ss[i].first), im.push_back(1);
+            else
+                ++im.back();
+        shared_ptr<SparseMatrixInfo<S>> rinfo;
+        vector<shared_ptr<SparseMatrixInfo<S>>> winfos(wfns[0]->n);
+        vector<vector<vector<int>>> idx_dm_to_wfns(wfns[0]->n);
+        if (trace_right)
+            rinfo = rotation_matrix_info_from_svd(opdq, qs, l, true, ilr, im);
+        for (int j = 0; j < wfns[0]->n; j++)
+            winfos[j] = wavefunction_info_from_svd(
+                qs, wfns[0]->infos[j], trace_right, ilr, im,
+                idx_dm_to_wfns[j]);
+        if (!trace_right)
+            rinfo = rotation_matrix_info_from_svd(opdq, qs, r, false, ilr, im);
+        rot_mat = make_shared<SparseMatrix<S, FLS>>();
+        new_wfns.resize(wfns.size());
+        if (trace_right)
+            rot_mat->allocate(rinfo);
+        for (size_t ir = 0; ir < wfns.size(); ir++) {
+            new_wfns[ir] = make_shared<SparseMatrixGroup<S, FLS>>();
+            new_wfns[ir]->allocate(winfos);
+        }
+        if (!trace_right)
+            rot_mat->allocate(rinfo);
+        int iss = 0;
+        for (int i = 0; i < (int)ilr.size(); i++) {
+            for (ubond_t j = 0; j < im[i]; j++)
+                if (trace_right)
+                    GMatrixFunctions<FLS>::copy(
+                        GMatrix<FLS>(rot_mat->data + rinfo->block_shifts[i] + j,
+                                     rinfo->n_states_bra[i], 1),
+                        GMatrix<FLS>(&l[ilr[i]]->ref()(0, ss[iss + j].second),
+                                     rinfo->n_states_bra[i], 1),
+                        rinfo->n_states_ket[i], l[ilr[i]]->shape[1]);
+                else
+                    GMatrixFunctions<FLS>::copy(
+                        GMatrix<FLS>(rot_mat->data + rinfo->block_shifts[i] +
+                                         j * rinfo->n_states_ket[i],
+                                     1, rinfo->n_states_ket[i]),
+                        GMatrix<FLS>(&r[ilr[i]]->ref()(ss[iss + j].second, 0),
+                                     1, rinfo->n_states_ket[i]));
+            for (size_t ir = 0; ir < wfns.size(); ir++)
+                for (int it = 0; it < wfns[ir]->n; it++)
+                    for (int iw : idx_dm_to_wfns[it][ilr[i]]) {
+                        int ix = winfos[it]->find_state(
+                            wfns[ir]->infos[it]->quanta[iw]);
+                        assert(ix != -1);
+                        if (trace_right)
+                            GMatrixFunctions<FLS>::multiply(
+                                (*rot_mat)[i], 3, (*(*wfns[ir])[it])[iw], false,
+                                (*(*new_wfns[ir])[it])[ix], 1.0, 0.0);
+                        else
+                            GMatrixFunctions<FLS>::multiply(
+                                (*(*wfns[ir])[it])[iw], false, (*rot_mat)[i], 3,
+                                (*(*new_wfns[ir])[it])[ix], 1.0, 0.0);
+                    }
+            iss += im[i];
+        }
+        if (normalize)
+            for (auto &wfn : new_wfns)
+                wfn->normalize();
+        assert(iss == ss.size());
+        return error;
+    }
     // Split density matrix to two MultiMPS tensors by solving eigenvalue
     // problem
     static FPS multi_split_density_matrix(
@@ -4428,6 +4541,8 @@ template <typename S, typename FL, typename FLS> struct MovingEnvironment {
                 for (size_t k = 0; k < new_wfns.size(); k++)
                     new_wfns[k]->normalize();
         } else {
+            for (int i = 0; i < dm->info->n; i++)
+                GMatrixFunctions<FLS>::conjugate((*dm)[i]);
             for (int i = 0; i < kk; i++) {
                 for (ubond_t j = 0; j < im[i]; j++)
                     GMatrixFunctions<FLS>::copy(

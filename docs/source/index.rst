@@ -133,6 +133,8 @@ Features
    :caption: User Guide
 
    user/installation
+   user/cluster-build
+   user/spinor-bigsite-mrcisd
    user/interfaces
    user/basic
    user/advanced

@@ -30,6 +30,101 @@ class TestCSRMatrix : public ::testing::Test {
     }
 };
 
+template <typename FL> FL rotation_value(double real, double imag) {
+    return FL(real);
+}
+
+template <>
+complex<double> rotation_value<complex<double>>(double real, double imag) {
+    return complex<double>(real, imag);
+}
+
+template <typename FL> void check_csr_operator_rotation() {
+    typedef SparseMatrix<SZ, FL> Matrix;
+    const SZ q(0, 0, 0);
+    auto make_info = [&](int m, int n) {
+        auto info = make_shared<SparseMatrixInfo<SZ>>();
+        info->allocate(1);
+        info->delta_quantum = info->quanta[0] = q;
+        info->is_wavefunction = info->is_fermion = false;
+        info->n_states_bra[0] = m;
+        info->n_states_ket[0] = n;
+        return info;
+    };
+    auto make_matrix = [&](const shared_ptr<SparseMatrixInfo<SZ>> &info) {
+        auto mat = make_shared<Matrix>(make_shared<VectorAllocator<double>>());
+        mat->allocate(info);
+        return mat;
+    };
+    auto cg = make_shared<CG<SZ>>();
+    OperatorFunctions<SZ, FL> dense_op(cg);
+    CSROperatorFunctions<SZ, FL> csr_op(cg);
+    for (bool trans : {false, true})
+        for (bool dense_storage : {false, true})
+            for (bool factored : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "trans=" << trans
+                             << " dense=" << dense_storage
+                             << " factored=" << factored);
+                auto ai = make_info(5, 4);
+                auto bi = make_info(trans ? 3 : 5, trans ? 5 : 3);
+                auto ki = make_info(trans ? 2 : 4, trans ? 4 : 2);
+                auto ci = make_info(3, 2);
+                auto a = make_matrix(ai), bra = make_matrix(bi);
+                auto ket = make_matrix(ki), dense = make_matrix(ci);
+                auto sparse = make_matrix(ci);
+                for (int i = 0; i < 5; i++)
+                    for (int j = 0; j < 4; j++)
+                        if (dense_storage || i == j)
+                            (*a)[0](i, j) = rotation_value<FL>(
+                                0.1 + 0.2 * i - 0.07 * j, 0.03 * (i - j));
+                for (auto rot : {bra, ket})
+                    for (size_t i = 0; i < rot->total_memory; i++)
+                        rot->data[i] = rotation_value<FL>(
+                            sin(double(i + 1)), cos(double(i + 2)));
+                for (size_t i = 0; i < dense->total_memory; i++)
+                    dense->data[i] = sparse->data[i] =
+                        rotation_value<FL>(0.01 * i, -0.02 * i);
+                auto csr = make_shared<CSRSparseMatrix<SZ, FL>>();
+                csr->from_dense(a);
+                EXPECT_EQ((*csr)[0].nnz == (*csr)[0].size(), dense_storage);
+                FL scale = rotation_value<FL>(0.6, -0.4);
+                if (factored) {
+                    a->factor = csr->factor = rotation_value<FL>(0.8, -0.1);
+                    bra->factor = rotation_value<FL>(0.7, 0.2);
+                    ket->factor = rotation_value<FL>(0.3, -0.8);
+                }
+                dense_op.tensor_rotate(a, dense, bra, ket, trans, scale);
+                csr_op.tensor_rotate(csr, sparse, bra, ket, trans, scale);
+                FL prefactor = scale * a->factor * xconj<FL>(bra->factor) * ket->factor;
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 2; j++) {
+                        FL expected = rotation_value<FL>(0.01 * (i * 2 + j),
+                                                         -0.02 * (i * 2 + j));
+                        for (int p = 0; p < 5; p++)
+                            for (int r = 0; r < 4; r++)
+                                expected += prefactor * xconj<FL>(trans
+                                    ? (*bra)[0](i, p) : (*bra)[0](p, i)) *
+                                    (*a)[0](p, r) * (trans
+                                    ? (*ket)[0](j, r) : (*ket)[0](r, j));
+                        EXPECT_LE(abs((*dense)[0](i, j) - expected), 1e-12);
+                        EXPECT_LE(abs((*sparse)[0](i, j) - expected), 1e-12);
+                    }
+                csr->deallocate();
+                for (auto mat : {a, bra, ket, dense, sparse}) mat->deallocate();
+                for (auto info : {ci, ki, bi, ai}) info->deallocate();
+            }
+}
+
+TEST_F(TestCSRMatrix, RealOperatorRotationAbs1eMinus12) {
+    check_csr_operator_rotation<double>();
+}
+
+#ifdef _USE_COMPLEX
+TEST_F(TestCSRMatrix, ComplexOperatorRotationAbs1eMinus12) {
+    check_csr_operator_rotation<complex<double>>();
+}
+#endif
+
 TEST_F(TestCSRMatrix, TestIadd) {
     Timer t;
     double dst = 0.0, spt = 0.0;
